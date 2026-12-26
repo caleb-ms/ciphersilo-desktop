@@ -10,17 +10,21 @@ use ciphersilo_core::constants::{
     blob_object_key, device_profile_object_key, thumb_object_key, SINGLE_PUT_MAX_ENCRYPTED_BYTES,
     VAULT_METADATA_KEY,
 };
-use ciphersilo_core::crypto::{decrypt_manifest_record, encrypt_thumbnail, FileDek};
+use ciphersilo_core::crypto::{
+    decrypt_manifest_record, encrypt_thumbnail, unwrap_file_dek, FileDek,
+};
 use ciphersilo_core::db::{SqliteVaultStore, VaultLocalStore};
 use ciphersilo_core::error::CoreError;
 use ciphersilo_core::keyring::{load_master_key, master_key_secret_key, InMemorySecretStore};
 use ciphersilo_core::models::{
-    current_desktop_platform, AddressingStyle, ByteRange, CompletedPart, ConnectionProbeResult,
-    DeviceProfileDto, ManifestRecordType, ObjectListPage, ObjectMetadata, ProviderPreset,
-    UsageTimeframe,
+    current_desktop_platform, AddressingStyle, BackupRule, BackupSourceType, ByteRange,
+    CompletedPart, ConnectionProbeResult, DeviceProfile, DeviceProfileDto, ManifestRecordType,
+    ObjectListPage, ObjectMetadata, ProviderPreset, StoredFileRecord, UsageTimeframe,
 };
 use ciphersilo_core::storage::{ByteStream, StorageProvider};
-use ciphersilo_core::vault::{DesktopConfig, VaultService, MAIN_ROOT_FOLDER_ID};
+use ciphersilo_core::vault::{
+    wipe_preview_cache, DesktopConfig, RuleBackupSummary, VaultService, MAIN_ROOT_FOLDER_ID,
+};
 use futures_util::stream;
 use tempfile::TempDir;
 
@@ -347,9 +351,13 @@ async fn init_refuses_overwrite_seeds_main_root_and_device_profile() {
     assert_eq!(init.recovery_mnemonic_words.len(), 24);
     assert!(storage.contains(VAULT_METADATA_KEY));
 
-    // Debug output must never leak secrets.
+    // Debug output must never leak secrets (exact format check avoids BIP39 substring collisions).
     let dbg = format!("{init:?}");
-    assert!(!dbg.contains(&init.recovery_mnemonic_words[0]));
+    let expected_dbg = format!(
+        "VaultInitOutcome {{ summary: {:?}, master_key: \"<redacted>\", recovery_mnemonic_words: \"<redacted>\", main_root_folder: {:?} }}",
+        init.summary, init.main_root_folder
+    );
+    assert_eq!(dbg, expected_dbg);
 
     // MasterKey cached in secret store.
     let cached = load_master_key(
@@ -656,4 +664,296 @@ async fn delete_file_tombstones_and_garbage_collects_blob_and_thumbnail() {
             .total_files,
         0
     );
+}
+
+#[tokio::test]
+async fn rename_folder_and_delete_folder_guard_main_root() {
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(storage, local_store.clone(), secrets, "linux-dev-folders");
+
+    let init = service
+        .init_new_vault("folder-ops-passphrase!", "Linux Folders", false)
+        .await
+        .unwrap();
+
+    let created = service
+        .create_folder(&init.master_key, Some(MAIN_ROOT_FOLDER_ID), "Photos")
+        .await
+        .unwrap();
+    let renamed = service
+        .rename_folder(&init.master_key, &created.folder_id, "  Family Photos  ")
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Family Photos");
+
+    // Blank name rejected.
+    let err = service
+        .rename_folder(&init.master_key, &created.folder_id, "   ")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidConfig(_)));
+
+    // Missing folder rejected.
+    let err = service
+        .rename_folder(&init.master_key, "missing-id", "Nope")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::ObjectNotFound(_)));
+
+    // Main root deletion rejected.
+    let err = service
+        .delete_folder(&init.master_key, MAIN_ROOT_FOLDER_ID)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidConfig(_)));
+
+    // Non-root deletion tombstones and removes from active list.
+    service
+        .delete_folder(&init.master_key, &created.folder_id)
+        .await
+        .unwrap();
+    let active = service.list_all_folders().unwrap();
+    assert!(!active.iter().any(|f| f.folder_id == created.folder_id));
+    assert!(
+        local_store
+            .get_folder_by_id(&created.folder_id)
+            .unwrap()
+            .unwrap()
+            .is_deleted
+    );
+
+    // Renaming a deleted folder is rejected.
+    let err = service
+        .rename_folder(&init.master_key, &created.folder_id, "Resurrect")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::ObjectNotFound(_)));
+}
+
+#[tokio::test]
+async fn remove_device_removes_remote_and_guards_current_device() {
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(storage.clone(), local_store.clone(), secrets, "linux-local");
+
+    let init = service
+        .init_new_vault("device-rm-passphrase!", "Local Linux", false)
+        .await
+        .unwrap();
+
+    // Cannot remove current device.
+    let err = service.remove_device("linux-local").await.unwrap_err();
+    assert_eq!(err, CoreError::CannotRemoveCurrentDevice);
+
+    // Seed a remote Android device profile.
+    let remote = DeviceProfile {
+        device_id: "android-phone-1".to_owned(),
+        friendly_name: "Pixel".to_owned(),
+        app_version: "1.0.1".to_owned(),
+        last_sync_epoch_ms: 1_798_000_000_000,
+        total_class_a_ops: 5,
+        total_class_b_ops: 10,
+        total_bytes_up: 1024,
+        total_bytes_down: 512,
+        platform: "Android".to_owned(),
+        first_connected_at_epoch_ms: 1_797_000_000_000,
+    };
+    service
+        .journal_engine()
+        .publish_device_profile(&init.master_key, remote)
+        .await
+        .unwrap();
+    let remote_key = device_profile_object_key("android-phone-1").unwrap();
+    assert!(storage.contains(&remote_key));
+
+    service.remove_device("android-phone-1").await.unwrap();
+    assert!(!storage.contains(&remote_key));
+    assert!(local_store
+        .get_device_profile("android-phone-1")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn decrypt_thumbnail_roundtrip_missing_and_invalid_webp() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-thumb",
+    );
+
+    let init = service
+        .init_new_vault("thumb-test-passphrase!", "Linux Thumb", false)
+        .await
+        .unwrap();
+    let src = temp.path().join("pic.jpg");
+    std::fs::write(&src, b"jpeg payload").unwrap();
+    let mut uploaded = service
+        .upload_file(
+            &init.master_key,
+            &src,
+            MAIN_ROOT_FOLDER_ID,
+            None,
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    // Without has_thumbnail -> Ok(None).
+    assert_eq!(
+        service
+            .decrypt_thumbnail(&init.master_key, &uploaded.file_id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Mark has_thumbnail = true without remote object -> Ok(None).
+    uploaded.has_thumbnail = true;
+    local_store
+        .upsert_file_record(&StoredFileRecord {
+            file: uploaded.clone(),
+            modified_by_device_id: "linux-dev-thumb".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(
+        service
+            .decrypt_thumbnail(&init.master_key, &uploaded.file_id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Valid CST1-encrypted WebP payload -> Ok(Some(bytes)).
+    let valid_webp = b"RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00".to_vec();
+    let file_dek = unwrap_file_dek(
+        &init.master_key,
+        &uploaded.file_id,
+        &uploaded.blob_id,
+        &uploaded.encrypted_dek_base64,
+    )
+    .unwrap();
+    let thumb_key = thumb_object_key(&uploaded.blob_id).unwrap();
+    let enc_valid = encrypt_thumbnail(&uploaded.blob_id, &file_dek, &valid_webp).unwrap();
+    storage.put_raw(&thumb_key, enc_valid);
+
+    let decrypted = service
+        .decrypt_thumbnail(&init.master_key, &uploaded.file_id)
+        .await
+        .unwrap();
+    assert_eq!(decrypted.as_deref(), Some(valid_webp.as_slice()));
+
+    // Non-WebP payload -> IntegrityCheckFailed.
+    let enc_invalid = encrypt_thumbnail(&uploaded.blob_id, &file_dek, b"<html>bad</html>").unwrap();
+    storage.put_raw(&thumb_key, enc_invalid);
+    let err = service
+        .decrypt_thumbnail(&init.master_key, &uploaded.file_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::IntegrityCheckFailed(_)));
+}
+
+#[tokio::test]
+async fn sync_backup_rules_deduplicates_and_respects_include_videos() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let watched = temp.path().join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    std::fs::write(watched.join("a.txt"), b"unique file a").unwrap();
+    std::fs::write(watched.join("b.mp4"), b"video bytes").unwrap();
+
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(storage, local_store.clone(), secrets, "linux-dev-rules");
+
+    let init = service
+        .init_new_vault("rules-test-passphrase!", "Linux Rules", false)
+        .await
+        .unwrap();
+
+    let mut rule = BackupRule {
+        rule_id: "rule-1".to_owned(),
+        source_type: BackupSourceType::FsPath,
+        source_identifier: watched.to_string_lossy().into_owned(),
+        source_label: "Watched".to_owned(),
+        target_folder_id: MAIN_ROOT_FOLDER_ID.to_owned(),
+        enabled: true,
+        include_videos: false,
+        created_at_epoch_ms: 1_798_000_000_000,
+        last_scan_cursor: None,
+    };
+    local_store.upsert_backup_rule(&rule).unwrap();
+
+    // First pass: skips video, uploads a.txt.
+    let first = service
+        .sync_backup_rules(&init.master_key, &staging_dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        RuleBackupSummary {
+            scanned_count: 1,
+            deduplicated_count: 0,
+            uploaded_count: 1,
+            failed_count: 0,
+        }
+    );
+
+    // Second pass with same rule: deduplicates a.txt.
+    let second = service
+        .sync_backup_rules(&init.master_key, &staging_dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        RuleBackupSummary {
+            scanned_count: 1,
+            deduplicated_count: 1,
+            uploaded_count: 0,
+            failed_count: 0,
+        }
+    );
+
+    // Enable include_videos: deduplicates a.txt, uploads b.mp4.
+    rule.include_videos = true;
+    local_store.upsert_backup_rule(&rule).unwrap();
+    let third = service
+        .sync_backup_rules(&init.master_key, &staging_dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        third,
+        RuleBackupSummary {
+            scanned_count: 2,
+            deduplicated_count: 1,
+            uploaded_count: 1,
+            failed_count: 0,
+        }
+    );
+}
+
+#[test]
+fn wipe_preview_cache_clears_contents_and_ignores_missing() {
+    let temp = TempDir::new().unwrap();
+    let missing = temp.path().join("does-not-exist");
+    wipe_preview_cache(&missing).unwrap();
+
+    let cache = temp.path().join("media_preview");
+    std::fs::create_dir_all(cache.join("nested")).unwrap();
+    std::fs::write(cache.join("thumb.webp"), b"RIFF").unwrap();
+    std::fs::write(cache.join("nested").join("part.tmp"), b"temp").unwrap();
+
+    wipe_preview_cache(&cache).unwrap();
+    assert!(cache.exists());
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
 }

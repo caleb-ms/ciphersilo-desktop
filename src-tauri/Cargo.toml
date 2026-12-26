@@ -14,7 +14,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64.workspace = true
+chrono.workspace = true
 ciphersilo-core = { path = "../crates/ciphersilo-core" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+uuid.workspace = true
+zeroize.workspace = true
