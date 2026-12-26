@@ -1,0 +1,200 @@
+//! Managed Tauri application state holding non-secret config, SQLite store,
+//! S3 storage provider, zeroized `MasterKey`, and active `FolderWatcher`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ciphersilo_core::crypto::MasterKey;
+use ciphersilo_core::db::{AppPaths, SqliteVaultStore, VaultLocalStore};
+use ciphersilo_core::error::CoreError;
+use ciphersilo_core::keyring::{credentials_secret_key, OsKeyringStore, SecretStore};
+use ciphersilo_core::models::{BackupSourceType, StorageCredentials};
+use ciphersilo_core::storage::S3StorageProvider;
+use ciphersilo_core::sync::FolderWatcher;
+use ciphersilo_core::vault::{wipe_preview_cache, DesktopConfig, VaultService};
+use tokio::sync::Mutex;
+
+/// Returns the keyring key used to store S3 credentials for `config`, matching `ciphersilo-cli`.
+pub fn credentials_key(config: &DesktopConfig) -> String {
+    credentials_secret_key(&format!("{}:{}", config.endpoint_url, config.bucket_name))
+}
+
+/// Returns the canonical `config.json` path inside `paths.config_dir`.
+pub fn config_path(paths: &AppPaths) -> PathBuf {
+    paths.config_dir.join("config.json")
+}
+
+/// Returns the ephemeral staging directory for streaming encryption/decryption.
+pub fn staging_dir(paths: &AppPaths) -> PathBuf {
+    paths.cache_dir.join("staging")
+}
+
+/// Builds an [`S3StorageProvider`] wired directly to `store.append_usage_event`.
+pub fn build_storage_provider(
+    config: &DesktopConfig,
+    credentials: StorageCredentials,
+    store: Arc<SqliteVaultStore>,
+) -> Result<Arc<S3StorageProvider>, CoreError> {
+    let bucket_config = config.to_bucket_config(credentials);
+    let usage_store = store;
+    let provider = S3StorageProvider::new(bucket_config)?
+        .with_usage_sink(Arc::new(move |event| {
+            let _ = usage_store.append_usage_event(&event);
+        }))
+        .with_source_tag("desktop");
+    Ok(Arc::new(provider))
+}
+
+/// Mutable runtime session guarded by an async [`Mutex`].
+#[derive(Default)]
+pub struct SessionState {
+    pub config: Option<DesktopConfig>,
+    pub store: Option<Arc<SqliteVaultStore>>,
+    pub storage: Option<Arc<S3StorageProvider>>,
+    pub master_key: Option<MasterKey>,
+    pub sync_paused: bool,
+    pub last_sync_epoch_ms: Option<i64>,
+    pub watcher: Option<FolderWatcher>,
+}
+
+impl SessionState {
+    /// Drops the in-memory `MasterKey` (zeroized on drop) and stops any active folder watcher.
+    pub fn clear_sensitive(&mut self) {
+        self.master_key = None;
+        self.watcher = None;
+    }
+
+    /// Builds a [`VaultService`] from the currently configured session handles.
+    pub fn build_vault_service(
+        &self,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Result<VaultService, CoreError> {
+        let config = self.config.as_ref().ok_or_else(|| {
+            CoreError::InvalidConfig("no bucket is currently configured".to_owned())
+        })?;
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| CoreError::Database("local vault database is not open".to_owned()))?;
+        let storage = self.storage.clone().ok_or_else(|| {
+            CoreError::InvalidConfig("storage client is not initialized".to_owned())
+        })?;
+
+        Ok(VaultService::new(
+            storage,
+            store,
+            secret_store,
+            config.device_id.clone(),
+            env!("CARGO_PKG_VERSION"),
+        ))
+    }
+
+    /// Clones unlocked handles so async commands can release the session mutex before I/O.
+    pub fn unlocked_context(
+        &self,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Result<
+        (
+            VaultService,
+            MasterKey,
+            Arc<SqliteVaultStore>,
+            DesktopConfig,
+        ),
+        CoreError,
+    > {
+        let master_key = self
+            .master_key
+            .clone()
+            .ok_or(CoreError::AuthenticationFailed)?;
+        let service = self.build_vault_service(secret_store)?;
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| CoreError::Database("local vault database is not open".to_owned()))?;
+        let config = self.config.clone().ok_or_else(|| {
+            CoreError::InvalidConfig("no bucket is currently configured".to_owned())
+        })?;
+        Ok((service, master_key, store, config))
+    }
+
+    /// Rebuilds the filesystem watcher for all enabled `FsPath` backup rules that exist on disk.
+    pub fn restart_watcher(&mut self) {
+        self.watcher = None;
+        if self.master_key.is_none() || self.sync_paused {
+            return;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Ok(rules) = store.get_backup_rules() else {
+            return;
+        };
+        let dirs: Vec<PathBuf> = rules
+            .into_iter()
+            .filter(|r| r.enabled && r.source_type == BackupSourceType::FsPath)
+            .map(|r| PathBuf::from(r.source_identifier))
+            .filter(|p| p.is_dir())
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        if let Ok((watcher, _rx)) = FolderWatcher::watch(&dirs) {
+            self.watcher = Some(watcher);
+        }
+    }
+}
+
+/// Top-level Tauri managed application state.
+pub struct AppState {
+    pub paths: AppPaths,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub session: Mutex<SessionState>,
+}
+
+impl AppState {
+    /// Initializes XDG paths, opens existing `config.json` and SQLite index if present,
+    /// and prepares the OS keyring store without requiring an active unlock.
+    pub fn initialize() -> Result<Self, CoreError> {
+        let paths = AppPaths::discover()?;
+        let _ = std::fs::create_dir_all(&paths.data_dir);
+        let _ = std::fs::create_dir_all(&paths.config_dir);
+        let _ = std::fs::create_dir_all(&paths.cache_dir);
+
+        let secret_store: Arc<dyn SecretStore> = Arc::new(OsKeyringStore::new());
+        let cfg_path = config_path(&paths);
+
+        let mut session = SessionState::default();
+        if cfg_path.exists() {
+            if let Ok(config) = DesktopConfig::load(&cfg_path) {
+                if let Ok(store) = SqliteVaultStore::open(&paths.vault_db_path()) {
+                    let store = Arc::new(store);
+                    let cred_key = credentials_key(&config);
+                    if let Ok(Some(creds)) = ciphersilo_core::keyring::load_storage_credentials(
+                        secret_store.as_ref(),
+                        &cred_key,
+                    ) {
+                        if let Ok(storage) = build_storage_provider(&config, creds, store.clone()) {
+                            session.storage = Some(storage);
+                        }
+                    }
+                    session.store = Some(store);
+                    session.config = Some(config);
+                }
+            }
+        }
+
+        Ok(Self {
+            paths,
+            secret_store,
+            session: Mutex::new(session),
+        })
+    }
+
+    /// Best-effort lock and preview-cache wipe invoked when the main window is destroyed.
+    pub fn emergency_lock_and_wipe(&self) {
+        if let Ok(mut session) = self.session.try_lock() {
+            session.clear_sensitive();
+        }
+        let _ = wipe_preview_cache(&self.paths.media_preview_cache_dir());
+    }
+}

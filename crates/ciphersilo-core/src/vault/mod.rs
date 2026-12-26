@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -22,8 +22,9 @@ use crate::constants::{
     blob_object_key, thumb_object_key, PLAINTEXT_CHUNK_SIZE_BYTES, VAULT_METADATA_KEY,
 };
 use crate::crypto::{
-    create_vault_envelope, decrypt_blob_stream, encrypt_blob_stream, generate_blob_id,
-    parse_vault_summary, rotate_passphrase as crypto_rotate_passphrase,
+    create_vault_envelope, decrypt_blob_stream, decrypt_thumbnail as crypto_decrypt_thumbnail,
+    encrypt_blob_stream, generate_blob_id, parse_vault_summary,
+    rotate_passphrase as crypto_rotate_passphrase,
     unlock_with_passphrase as crypto_unlock_with_passphrase,
     unlock_with_recovery_key as crypto_unlock_with_recovery_key, unwrap_file_dek, wrap_file_dek,
     FileDek, MasterKey, VaultEnvelopeSummary,
@@ -32,9 +33,9 @@ use crate::db::VaultLocalStore;
 use crate::error::CoreError;
 use crate::keyring::{delete_master_key, master_key_secret_key, store_master_key, SecretStore};
 use crate::models::{
-    current_desktop_platform, AddressingStyle, BucketConfig, DeviceProfile, LocalPresenceState,
-    LocalReconciliationSummary, ProviderPreset, StorageCredentials, UsageSummary, UsageTimeframe,
-    VaultFile, VaultFolder,
+    current_desktop_platform, AddressingStyle, BackupSourceType, BucketConfig, DeviceProfile,
+    LocalPresenceState, LocalReconciliationSummary, ProviderPreset, StorageCredentials,
+    UsageSummary, UsageTimeframe, VaultFile, VaultFolder,
 };
 use crate::storage::{ResumableMultipartUploader, StorageProvider};
 use crate::sync::{
@@ -233,6 +234,71 @@ pub struct DownloadOutcome {
     pub destination: PathBuf,
     pub plain_size_bytes: u64,
     pub blake3_hash_hex: String,
+}
+
+/// Summary returned after scanning and syncing enabled filesystem backup rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuleBackupSummary {
+    pub scanned_count: usize,
+    pub deduplicated_count: usize,
+    pub uploaded_count: usize,
+    pub failed_count: usize,
+}
+
+/// Safely removes all contents of `cache_dir` without failing if the directory does not exist.
+pub fn wipe_preview_cache(cache_dir: &Path) -> Result<(), CoreError> {
+    if !cache_dir.exists() {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(cache_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(CoreError::Io(format!(
+                "failed to read preview cache directory '{}': {err}",
+                cache_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to iterate preview cache directory '{}': {err}",
+                    cache_dir.display()
+                )));
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to inspect preview cache entry '{}': {err}",
+                    path.display()
+                )));
+            }
+        };
+        let result = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to remove preview cache entry '{}': {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pure-Rust vault orchestration service shared across CLI and desktop UI.
@@ -550,6 +616,74 @@ impl VaultService {
         engine.record_local_folder_mutation(folder.clone())?;
         engine.flush_pending_journal(master_key).await?;
         Ok(folder)
+    }
+
+    /// Renames an active vault folder and flushes the journal.
+    pub async fn rename_folder(
+        &self,
+        master_key: &MasterKey,
+        folder_id: &str,
+        new_name: &str,
+    ) -> Result<VaultFolder, CoreError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "folder name must not be empty".to_owned(),
+            ));
+        }
+
+        let mut folder = self
+            .local_store
+            .get_folder_by_id(folder_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(folder_id.to_owned()))?;
+        if folder.is_deleted {
+            return Err(CoreError::ObjectNotFound(folder_id.to_owned()));
+        }
+
+        folder.name = trimmed.to_owned();
+        folder.updated_at_epoch_ms = (self.clock)();
+
+        let engine = self.journal_engine();
+        engine.record_local_folder_mutation(folder)?;
+        engine.flush_pending_journal(master_key).await?;
+
+        self.local_store
+            .get_folder_by_id(folder_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(folder_id.to_owned()))
+    }
+
+    /// Tombstones a non-root vault folder and flushes the journal.
+    pub async fn delete_folder(
+        &self,
+        master_key: &MasterKey,
+        folder_id: &str,
+    ) -> Result<(), CoreError> {
+        if folder_id == MAIN_ROOT_FOLDER_ID {
+            return Err(CoreError::InvalidConfig(
+                "cannot delete the Main root folder".to_owned(),
+            ));
+        }
+
+        let mut folder = self
+            .local_store
+            .get_folder_by_id(folder_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(folder_id.to_owned()))?;
+        if folder.is_deleted {
+            return Err(CoreError::ObjectNotFound(folder_id.to_owned()));
+        }
+        if folder.is_main_root {
+            return Err(CoreError::InvalidConfig(
+                "cannot delete the Main root folder".to_owned(),
+            ));
+        }
+
+        folder.is_deleted = true;
+        folder.updated_at_epoch_ms = (self.clock)();
+
+        let engine = self.journal_engine();
+        engine.record_local_folder_mutation(folder)?;
+        engine.flush_pending_journal(master_key).await?;
+        Ok(())
     }
 
     /// Streams `local_path` through `CSL1` encryption into `staging_dir`, uploads via single PUT
@@ -948,6 +1082,135 @@ impl VaultService {
         self.journal_engine().pull_device_profiles(master_key).await
     }
 
+    /// Removes another connected device profile remotely and locally.
+    pub async fn remove_device(&self, device_id: &str) -> Result<(), CoreError> {
+        self.journal_engine().remove_device_profile(device_id).await
+    }
+
+    /// Fetches, unwraps, decrypts (`CST1`), and validates a WebP cloud thumbnail for `file_id`.
+    ///
+    /// Returns `Ok(None)` if the file has no thumbnail or the remote thumbnail object is missing.
+    pub async fn decrypt_thumbnail(
+        &self,
+        master_key: &MasterKey,
+        file_id: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let record = self
+            .local_store
+            .get_file_record_by_id(file_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(file_id.to_owned()))?;
+        if record.file.is_deleted {
+            return Err(CoreError::ObjectNotFound(file_id.to_owned()));
+        }
+
+        let file = record.file;
+        if !file.has_thumbnail {
+            return Ok(None);
+        }
+
+        let thumb_key = thumb_object_key(&file.blob_id)?;
+        let encrypted = match self.storage.get_object(&thumb_key).await {
+            Ok(bytes) => bytes,
+            Err(CoreError::ObjectNotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        let file_dek = unwrap_file_dek(
+            master_key,
+            &file.file_id,
+            &file.blob_id,
+            &file.encrypted_dek_base64,
+        )?;
+        let plaintext = crypto_decrypt_thumbnail(&file.blob_id, &file_dek, &encrypted)?;
+        if !is_valid_webp_bytes(&plaintext) {
+            return Err(CoreError::IntegrityCheckFailed(format!(
+                "decrypted thumbnail for '{file_id}' is not valid WebP"
+            )));
+        }
+
+        Ok(Some(plaintext.to_vec()))
+    }
+
+    /// Walks enabled `FsPath` backup rules, skips videos when `include_videos` is false,
+    /// deduplicates against active vault files via streaming BLAKE3-256, and uploads new files.
+    pub async fn sync_backup_rules(
+        &self,
+        master_key: &MasterKey,
+        staging_dir: &Path,
+    ) -> Result<RuleBackupSummary, CoreError> {
+        let mut summary = RuleBackupSummary::default();
+        let rules = self.local_store.get_backup_rules()?;
+        let mut hash_buf = vec![0u8; 256 * 1024];
+
+        for mut rule in rules {
+            if !rule.enabled || rule.source_type != BackupSourceType::FsPath {
+                continue;
+            }
+            let root = PathBuf::from(&rule.source_identifier);
+            if !root.is_dir() {
+                continue;
+            }
+
+            let mut stack = vec![root];
+            while let Some(dir) = stack.pop() {
+                let Ok(read_dir) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut entries: Vec<_> = read_dir.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    if !rule.include_videos && guess_mime_type(&path).starts_with("video/") {
+                        continue;
+                    }
+
+                    summary.scanned_count += 1;
+                    let hash_hex = match hash_file_blake3_hex(&path, &mut hash_buf) {
+                        Ok(h) => h,
+                        Err(_) => {
+                            summary.failed_count += 1;
+                            continue;
+                        }
+                    };
+                    if self
+                        .local_store
+                        .find_active_file_by_content_hash(&hash_hex)?
+                        .is_some()
+                    {
+                        summary.deduplicated_count += 1;
+                        continue;
+                    }
+
+                    match self
+                        .upload_file(master_key, &path, &rule.target_folder_id, None, staging_dir)
+                        .await
+                    {
+                        Ok(_) => summary.uploaded_count += 1,
+                        Err(_) => summary.failed_count += 1,
+                    }
+                }
+            }
+
+            rule.last_scan_cursor = Some((self.clock)().to_string());
+            let _ = self.local_store.upsert_backup_rule(&rule);
+        }
+
+        Ok(summary)
+    }
+
     /// Returns aggregated storage usage metrics for `timeframe`.
     pub fn usage_summary(&self, timeframe: UsageTimeframe) -> Result<UsageSummary, CoreError> {
         self.local_store
@@ -1049,6 +1312,33 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
+fn is_valid_webp_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+fn hash_file_blake3_hex(path: &Path, buf: &mut [u8]) -> Result<String, CoreError> {
+    let mut file = File::open(path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed to open '{}' for hashing: {err}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Hasher::new();
+    loop {
+        let read = file.read(buf).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to read '{}' for hashing: {err}",
+                path.display()
+            ))
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn guess_mime_type(path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -1062,10 +1352,14 @@ fn guess_mime_type(path: &Path) -> &'static str {
         Some("heic") => "image/heic",
         Some("heif") => "image/heif",
         Some("svg") => "image/svg+xml",
-        Some("mp4") => "video/mp4",
+        Some("mp4" | "m4v") => "video/mp4",
         Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
         Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("3gp") => "video/3gpp",
+        Some("wmv") => "video/x-ms-wmv",
+        Some("flv") => "video/x-flv",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
         Some("flac") => "audio/flac",
