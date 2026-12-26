@@ -121,4 +121,13 @@ pub enum CoreError {
 
     #[error("filesystem watcher error: {0}")]
     Watcher(String),
+
+    #[error("a vault already exists in this bucket")]
+    VaultAlreadyExists,
+
+    #[error("no vault found in this bucket")]
+    VaultNotFound,
+
+    #[error("integrity check failed: {0}")]
+    IntegrityCheckFailed(String),
 }
