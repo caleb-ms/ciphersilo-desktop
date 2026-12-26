@@ -1,0 +1,121 @@
+/* Emerald/Teal Dark+Light tokens matching Android CipherSiloTheme.kt */
+:root {
+  --primary: #0f766e;
+  --on-primary: #ffffff;
+  --primary-container: #ccfbf1;
+  --on-primary-container: #042f2e;
+  --secondary: #059669;
+  --background: #f5f8f7;
+  --on-background: #0f1a18;
+  --on-surface-variant: #485e59;
+  --surface-container: #ffffff;
+  --surface-container-low: #eff4f2;
+  --outline-variant: #d0ddd9;
+  --error: #dc2626;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary: #2dd4bf;
+    --on-primary: #032823;
+    --primary-container: #0f3d36;
+    --on-primary-container: #99f6e4;
+    --secondary: #34d399;
+    --background: #080d0c;
+    --on-background: #e6efed;
+    --on-surface-variant: #9ab0aa;
+    --surface-container: #131c1a;
+    --surface-container-low: #0f1615;
+    --outline-variant: #22312e;
+    --error: #f87171;
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  background-color: var(--background);
+  color: var(--on-background);
+}
+
+.shell {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 2rem;
+}
+
+.card {
+  width: 100%;
+  max-width: 560px;
+  padding: 2.25rem;
+  border-radius: 18px;
+  background-color: var(--surface-container);
+  border: 1px solid var(--outline-variant);
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.25rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background-color: var(--primary-container);
+  color: var(--on-primary-container);
+  margin-bottom: 1rem;
+}
+
+h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.75rem;
+  letter-spacing: -0.025em;
+}
+
+p {
+  margin: 0 0 1.5rem;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+}
+
+.meta {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 1rem;
+  border-radius: 14px;
+  background-color: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+}
+
+.meta dt {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.meta dd {
+  margin: 0.2rem 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.875rem;
+  color: var(--primary);
+  word-break: break-all;
+}

@@ -1,0 +1,17 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+
+# Tauri
+src-tauri/target
+src-tauri/gen
+
+# Frontend
+ui/node_modules
+ui/dist
+
+# OS / Editor / Env
+.DS_Store
+*.swp
+.env
+.env.*

@@ -1,0 +1,10 @@
+[package]
+name = "ciphersilo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless CLI for CipherSilo Desktop parity testing and server/NAS workflows."
+
+[dependencies]
+ciphersilo-core = { path = "../ciphersilo-core" }
