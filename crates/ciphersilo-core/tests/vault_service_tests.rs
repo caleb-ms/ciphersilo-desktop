@@ -318,6 +318,8 @@ fn desktop_config_save_load_round_trip() {
         vault_id: Some("vault-123".to_owned()),
         download_dir: temp.path().join("downloads"),
         theme_mode: "dark".to_owned(),
+        minimize_to_tray: false,
+        notifications_enabled: false,
     };
     cfg.save(&cfg_path).unwrap();
     let loaded = DesktopConfig::load(&cfg_path).unwrap();
@@ -327,6 +329,30 @@ fn desktop_config_save_load_round_trip() {
     assert!(!raw.contains("secret_access_key"));
     assert!(!raw.contains("access_key_id"));
     assert!(!raw.contains("master_key"));
+}
+
+#[test]
+fn desktop_config_defaults_tray_and_notifications_for_older_json() {
+    let temp = TempDir::new().unwrap();
+    let cfg_path = temp.path().join("config.json");
+    let legacy_json = r#"{
+        "preset": "CustomS3",
+        "endpoint_url": "http://127.0.0.1:9000",
+        "bucket_name": "ciphersilo-legacy",
+        "region": "us-east-1",
+        "addressing_style": "PathStyle",
+        "device_id": "linux-legacy-1",
+        "friendly_name": "Legacy Workstation",
+        "vault_id": "vault-legacy",
+        "download_dir": "/tmp/downloads",
+        "theme_mode": "system"
+    }"#;
+    std::fs::write(&cfg_path, legacy_json).unwrap();
+
+    let loaded = DesktopConfig::load(&cfg_path).unwrap();
+    assert!(loaded.minimize_to_tray);
+    assert!(loaded.notifications_enabled);
+    assert_eq!(loaded.bucket_name, "ciphersilo-legacy");
 }
 
 #[tokio::test]

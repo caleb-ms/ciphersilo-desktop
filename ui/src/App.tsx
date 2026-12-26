@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { Loader2, ShieldCheck, X } from "lucide-react";
 import { DashboardView } from "./components/DashboardView";
 import { OnboardingView } from "./components/OnboardingView";
@@ -151,6 +152,62 @@ export function App() {
       showToast(errorMessage(err), "error");
     }
   }, [bootstrap?.themeMode, showToast]);
+
+  // Keep UI synchronized with system tray actions and background sync events.
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const register = async () => {
+      try {
+        const unSync = await listen("ciphersilo://sync-updated", () => {
+          if (!disposed) {
+            setSyncVersion((v) => v + 1);
+          }
+        });
+        if (disposed) {
+          unSync();
+          return;
+        }
+        unlisteners.push(unSync);
+
+        const unLocked = await listen("ciphersilo://locked", () => {
+          if (!disposed) {
+            setScreen("locked");
+            setActiveTab("dashboard");
+            void refreshBootstrap();
+          }
+        });
+        if (disposed) {
+          unLocked();
+          return;
+        }
+        unlisteners.push(unLocked);
+
+        const unState = await listen("ciphersilo://state-changed", () => {
+          if (!disposed) {
+            void refreshBootstrap();
+          }
+        });
+        if (disposed) {
+          unState();
+          return;
+        }
+        unlisteners.push(unState);
+      } catch {
+        // Ignore when running outside the Tauri runtime.
+      }
+    };
+
+    void register();
+
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [refreshBootstrap]);
 
   const renderToast = () =>
     toast ? (

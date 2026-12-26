@@ -1,6 +1,8 @@
 mod commands;
 mod dto;
+mod notify;
 mod state;
+mod tray;
 
 use state::AppState;
 use tauri::{Manager, WindowEvent};
@@ -11,12 +13,28 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(app_state)
-        .on_window_event(|window, event| {
-            if let WindowEvent::Destroyed = event {
+        .setup(|app| {
+            tray::setup_tray(app)?;
+            tray::spawn_background_sync_loop(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                let state = window.state::<AppState>();
+                if !state.is_quitting() && state.should_minimize_to_tray() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    state.emergency_lock_and_wipe();
+                }
+            }
+            WindowEvent::Destroyed => {
                 let state = window.state::<AppState>();
                 state.emergency_lock_and_wipe();
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,

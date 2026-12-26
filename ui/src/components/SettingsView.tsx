@@ -112,6 +112,32 @@ export function SettingsView({
     }
   };
 
+  const handleToggleMinimizeToTray = async () => {
+    const next = !bootstrap.minimizeToTray;
+    onUpdateBootstrap({ minimizeToTray: next });
+    try {
+      const updated = await ipc.updateSettings({ minimizeToTray: next });
+      onUpdateBootstrap({ minimizeToTray: updated.minimizeToTray });
+    } catch (err) {
+      onUpdateBootstrap({ minimizeToTray: bootstrap.minimizeToTray });
+      onToast(errorMessage(err), "error");
+    }
+  };
+
+  const handleToggleNotifications = async () => {
+    const next = !bootstrap.notificationsEnabled;
+    onUpdateBootstrap({ notificationsEnabled: next });
+    try {
+      const updated = await ipc.updateSettings({ notificationsEnabled: next });
+      onUpdateBootstrap({ notificationsEnabled: updated.notificationsEnabled });
+    } catch (err) {
+      onUpdateBootstrap({
+        notificationsEnabled: bootstrap.notificationsEnabled,
+      });
+      onToast(errorMessage(err), "error");
+    }
+  };
+
   const handleRotatePassphrase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newPass.length < 8) {
@@ -252,6 +278,51 @@ export function SettingsView({
               </button>
             ))}
           </div>
+        </div>
+      </section>
+
+      {/* Desktop & Tray */}
+      <section className="card">
+        <h2>Desktop &amp; Tray</h2>
+
+        <div className="setting-row">
+          <div>
+            <strong>Minimize to system tray on close</strong>
+            <div className="muted" style={{ fontSize: "0.8rem" }}>
+              Keep CipherSilo running in the background for automatic sync when you
+              close the window.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={bootstrap.minimizeToTray}
+            aria-label="Minimize to system tray on close"
+            className={`toggle-switch ${bootstrap.minimizeToTray ? "on" : ""}`}
+            onClick={() => void handleToggleMinimizeToTray()}
+          >
+            <span className="toggle-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <strong>Desktop notifications</strong>
+            <div className="muted" style={{ fontSize: "0.8rem" }}>
+              Show summary alerts for background sync, errors, and locking.
+              Notifications never display filenames, folders, or credentials.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={bootstrap.notificationsEnabled}
+            aria-label="Desktop notifications"
+            className={`toggle-switch ${bootstrap.notificationsEnabled ? "on" : ""}`}
+            onClick={() => void handleToggleNotifications()}
+          >
+            <span className="toggle-thumb" />
+          </button>
         </div>
       </section>
 

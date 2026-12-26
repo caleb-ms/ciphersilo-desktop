@@ -769,6 +769,8 @@ async fn run(cli: Cli) -> Result<(), CoreError> {
                 vault_id: vault_id.clone(),
                 download_dir,
                 theme_mode,
+                minimize_to_tray: true,
+                notifications_enabled: true,
             };
             desktop_config.save(&paths.config_path())?;
 

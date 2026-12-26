@@ -57,6 +57,10 @@ fn default_download_dir() -> PathBuf {
     DesktopConfig::default_download_dir()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Non-secret desktop configuration persisted at `<config_dir>/config.json`.
 ///
 /// S3 credentials and cached master keys are NEVER stored in this struct or file.
@@ -74,6 +78,10 @@ pub struct DesktopConfig {
     pub download_dir: PathBuf,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl DesktopConfig {

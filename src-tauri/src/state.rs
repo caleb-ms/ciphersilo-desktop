@@ -2,6 +2,7 @@
 //! S3 storage provider, zeroized `MasterKey`, and active `FolderWatcher`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ciphersilo_core::crypto::MasterKey;
@@ -12,7 +13,8 @@ use ciphersilo_core::models::{BackupSourceType, StorageCredentials};
 use ciphersilo_core::storage::S3StorageProvider;
 use ciphersilo_core::sync::FolderWatcher;
 use ciphersilo_core::vault::{wipe_preview_cache, DesktopConfig, VaultService};
-use tokio::sync::Mutex;
+use tauri::menu::MenuItem;
+use tokio::sync::{Mutex, Notify};
 
 /// Returns the keyring key used to store S3 credentials for `config`, matching `ciphersilo-cli`.
 pub fn credentials_key(config: &DesktopConfig) -> String {
@@ -117,8 +119,9 @@ impl SessionState {
         Ok((service, master_key, store, config))
     }
 
-    /// Rebuilds the filesystem watcher for all enabled `FsPath` backup rules that exist on disk.
-    pub fn restart_watcher(&mut self) {
+    /// Rebuilds the filesystem watcher for all enabled `FsPath` backup rules that exist on disk
+    /// and bridges change notifications to `watcher_notify`.
+    pub fn restart_watcher(&mut self, watcher_notify: Arc<Notify>) {
         self.watcher = None;
         if self.master_key.is_none() || self.sync_paused {
             return;
@@ -138,8 +141,13 @@ impl SessionState {
         if dirs.is_empty() {
             return;
         }
-        if let Ok((watcher, _rx)) = FolderWatcher::watch(&dirs) {
+        if let Ok((watcher, mut rx)) = FolderWatcher::watch(&dirs) {
             self.watcher = Some(watcher);
+            tauri::async_runtime::spawn(async move {
+                while rx.recv().await.is_some() {
+                    watcher_notify.notify_one();
+                }
+            });
         }
     }
 }
@@ -149,6 +157,11 @@ pub struct AppState {
     pub paths: AppPaths,
     pub secret_store: Arc<dyn SecretStore>,
     pub session: Mutex<SessionState>,
+    quitting: AtomicBool,
+    minimize_to_tray: AtomicBool,
+    notifications_enabled: AtomicBool,
+    pub watcher_notify: Arc<Notify>,
+    pause_menu_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 impl AppState {
@@ -164,8 +177,12 @@ impl AppState {
         let cfg_path = config_path(&paths);
 
         let mut session = SessionState::default();
+        let mut minimize_to_tray = true;
+        let mut notifications_enabled = true;
         if cfg_path.exists() {
             if let Ok(config) = DesktopConfig::load(&cfg_path) {
+                minimize_to_tray = config.minimize_to_tray;
+                notifications_enabled = config.notifications_enabled;
                 if let Ok(store) = SqliteVaultStore::open(&paths.vault_db_path()) {
                     let store = Arc::new(store);
                     let cred_key = credentials_key(&config);
@@ -187,10 +204,54 @@ impl AppState {
             paths,
             secret_store,
             session: Mutex::new(session),
+            quitting: AtomicBool::new(false),
+            minimize_to_tray: AtomicBool::new(minimize_to_tray),
+            notifications_enabled: AtomicBool::new(notifications_enabled),
+            watcher_notify: Arc::new(Notify::new()),
+            pause_menu_item: std::sync::Mutex::new(None),
         })
     }
 
-    /// Best-effort lock and preview-cache wipe invoked when the main window is destroyed.
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Relaxed)
+    }
+
+    pub fn set_quitting(&self, value: bool) {
+        self.quitting.store(value, Ordering::Relaxed);
+    }
+
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray.load(Ordering::Relaxed)
+    }
+
+    pub fn set_minimize_to_tray(&self, value: bool) {
+        self.minimize_to_tray.store(value, Ordering::Relaxed);
+    }
+
+    pub fn notifications_enabled(&self) -> bool {
+        self.notifications_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_notifications_enabled(&self, value: bool) {
+        self.notifications_enabled.store(value, Ordering::Relaxed);
+    }
+
+    pub fn set_pause_menu_item(&self, item: MenuItem<tauri::Wry>) {
+        if let Ok(mut guard) = self.pause_menu_item.lock() {
+            *guard = Some(item);
+        }
+    }
+
+    pub fn set_tray_pause_label(&self, paused: bool) {
+        if let Ok(guard) = self.pause_menu_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if paused { "Resume Sync" } else { "Pause Sync" };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+
+    /// Best-effort lock and preview-cache wipe invoked when the main window is destroyed or app quits.
     pub fn emergency_lock_and_wipe(&self) {
         if let Ok(mut session) = self.session.try_lock() {
             session.clear_sensitive();
