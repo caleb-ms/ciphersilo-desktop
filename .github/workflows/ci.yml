@@ -62,5 +62,25 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Start disposable MinIO container
+        run: |
+          docker run -d --name ciphersilo-minio \
+            -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            cgr.dev/chainguard/minio:latest server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+              echo "MinIO is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "MinIO failed to become ready within 30s"
+          docker logs ciphersilo-minio || true
+          exit 1
+
       - name: Run tests
+        env:
+          CIPHERSILO_REQUIRE_MINIO: "true"
         run: cargo test --workspace

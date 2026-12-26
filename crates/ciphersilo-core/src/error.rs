@@ -48,4 +48,62 @@ pub enum CoreError {
 
     #[error("internal crypto error: {0}")]
     Internal(String),
+
+    #[error("invalid storage configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("device clock skew rejected by provider ({diagnostic_code})")]
+    ClockSkew { diagnostic_code: String },
+
+    #[error("bucket region mismatch ({diagnostic_code}): {message}")]
+    RegionMismatch {
+        message: String,
+        diagnostic_code: String,
+    },
+
+    #[error("invalid storage credentials ({diagnostic_code}): {message}")]
+    InvalidCredentials {
+        message: String,
+        diagnostic_code: String,
+    },
+
+    #[error("access denied by storage provider ({diagnostic_code}): {message}")]
+    AccessDenied {
+        message: String,
+        diagnostic_code: String,
+    },
+
+    #[error("bucket not found ({diagnostic_code}): {message}")]
+    BucketNotFound {
+        message: String,
+        diagnostic_code: String,
+    },
+
+    #[error("object not found: {0}")]
+    ObjectNotFound(String),
+
+    #[error("multipart part too small: {0}")]
+    MultipartPartTooSmall(String),
+
+    #[error("HTTP failure {status_code} ({provider_code:?}): {message}")]
+    HttpFailure {
+        status_code: u16,
+        provider_code: Option<String>,
+        message: String,
+    },
+
+    #[error("request timed out: {0}")]
+    Timeout(String),
+
+    #[error("TLS handshake failed: {0}")]
+    TlsHandshakeFailure(String),
+
+    #[error("storage unreachable / offline: {0}")]
+    Offline(String),
+
+    #[error("forbidden HTTP header policy violation: {0}")]
+    ForbiddenHeader(String),
+
+    #[error("XML parse error: {0}")]
+    XmlParse(String),
 }
