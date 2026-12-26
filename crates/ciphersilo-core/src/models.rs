@@ -15,6 +15,85 @@ pub struct ByteRange {
     pub end_inclusive: u64,
 }
 
+impl ByteRange {
+    pub fn length(&self) -> u64 {
+        self.end_inclusive
+            .saturating_sub(self.start_inclusive)
+            .saturating_add(1)
+    }
+
+    pub fn to_header_value(&self) -> String {
+        format!("bytes={}-{}", self.start_inclusive, self.end_inclusive)
+    }
+}
+
+/// Metadata returned for an S3 object from `HEAD` or `ListObjectsV2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMetadata {
+    pub key: String,
+    pub content_length: u64,
+    pub etag: Option<String>,
+    pub last_modified_epoch_ms: Option<i64>,
+}
+
+/// Single page returned from S3 `ListObjectsV2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectListPage {
+    pub objects: Vec<ObjectMetadata>,
+    pub next_continuation_token: Option<String>,
+    pub is_truncated: bool,
+}
+
+/// Completed S3 multipart upload part descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedPart {
+    pub part_number: u32,
+    pub etag: String,
+}
+
+/// Result of probing an S3 bucket for reachability and existing `vault.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionProbeResult {
+    pub bucket_reachable: bool,
+    pub existing_vault_detected: bool,
+}
+
+/// Billing class of an S3 storage operation for usage ledger accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationClass {
+    ClassA,
+    ClassB,
+    Free,
+}
+
+/// Specific S3 operation type recorded in the usage ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageOpType {
+    HeadObject,
+    GetObject,
+    GetRange,
+    ListObjectsV2,
+    PutObject,
+    InitMultipart,
+    UploadPart,
+    CompleteMultipart,
+    AbortMultipart,
+    DeleteObject,
+    DeleteObjectsBatch,
+}
+
+/// Usage ledger event emitted for each storage operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLedgerEvent {
+    pub event_id: String,
+    pub timestamp_epoch_ms: i64,
+    pub op_type: StorageOpType,
+    pub op_class: OperationClass,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub source_tag: String,
+}
+
 /// `CSM1` envelope record type byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
