@@ -21,15 +21,19 @@ blake3 = "1"
 bytes = "1"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust", "windows-native", "apple-native"] }
 md-5 = "0.10"
+notify = "7"
 quick-xml = "0.37"
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

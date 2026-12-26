@@ -14,14 +14,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
+use ciphersilo_core::crypto::MasterKey;
+use ciphersilo_core::db::{SqliteVaultStore, VaultLocalStore};
 use ciphersilo_core::models::{
-    AddressingStyle, ByteRange, OperationClass, StorageCredentials, UsageLedgerEvent,
+    current_desktop_platform, AddressingStyle, ByteRange, DeviceProfile, LocalPresenceState,
+    OperationClass, StorageCredentials, UsageLedgerEvent, VaultFile, VaultFolder,
 };
 use ciphersilo_core::storage::{
     sign_request, MultipartCheckpoint, MultipartCheckpointListener, ObservedRequest,
     ProviderPresets, ResumableMultipartUploader, S3StorageProvider, S3UrlBuilder, StorageProvider,
     EMPTY_PAYLOAD_SHA256, SERVICE_S3,
 };
+use ciphersilo_core::sync::JournalSyncEngine;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -406,6 +410,254 @@ async fn minio_end_to_end_storage_parity() {
     let _ = provider
         .delete_objects(&["vault.json".to_owned(), blob_key.to_owned()])
         .await;
+    let _ = signed_bucket_admin_request(
+        &admin_client,
+        &endpoint,
+        &bucket,
+        &credentials,
+        reqwest::Method::DELETE,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn minio_dual_device_sync_and_profiles() {
+    let endpoint = env_or("CIPHERSILO_MINIO_ENDPOINT", "http://127.0.0.1:9000");
+    let credentials = StorageCredentials {
+        access_key_id: env_or("CIPHERSILO_MINIO_ACCESS_KEY", "minioadmin"),
+        secret_access_key: env_or("CIPHERSILO_MINIO_SECRET_KEY", "minioadmin"),
+        session_token: None,
+    };
+
+    let admin_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let bucket = format!("ciphersilo-d3-sync-{}", Uuid::new_v4().simple());
+    let create_resp = signed_bucket_admin_request(
+        &admin_client,
+        &endpoint,
+        &bucket,
+        &credentials,
+        reqwest::Method::PUT,
+    )
+    .await;
+
+    match create_resp {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            panic!("failed to create disposable MinIO bucket '{bucket}': HTTP {status} {body}");
+        }
+        Err(err) => {
+            if require_minio() {
+                panic!(
+                    "CIPHERSILO_REQUIRE_MINIO=true but MinIO at {endpoint} is unreachable: {err}"
+                );
+            }
+            eprintln!(
+                "Skipping minio_dual_device_sync_and_profiles: MinIO unreachable at {endpoint} ({err})"
+            );
+            return;
+        }
+    }
+
+    let observed = Arc::new(Mutex::new(Vec::<ObservedRequest>::new()));
+    let config = ProviderPresets::custom_s3(
+        &endpoint,
+        &bucket,
+        "us-east-1",
+        AddressingStyle::PathStyle,
+        credentials.clone(),
+    )
+    .unwrap();
+    let observed_clone = Arc::clone(&observed);
+    let provider = Arc::new(
+        S3StorageProvider::new(config)
+            .unwrap()
+            .with_observer(Arc::new(move |req| {
+                observed_clone.lock().unwrap().push(req.clone());
+            }))
+            .with_source_tag("minio-d3-sync"),
+    );
+
+    let mk = MasterKey::generate();
+    let linux_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let android_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+
+    let linux = JournalSyncEngine::new(
+        Arc::clone(&provider) as Arc<dyn StorageProvider>,
+        Arc::clone(&linux_store) as Arc<dyn VaultLocalStore>,
+        "device-linux",
+    )
+    .with_compaction_threshold(2);
+
+    let android = JournalSyncEngine::new(
+        Arc::clone(&provider) as Arc<dyn StorageProvider>,
+        Arc::clone(&android_store) as Arc<dyn VaultLocalStore>,
+        "device-android",
+    );
+
+    // Linux creates root + folder + file and publishes Linux device profile.
+    linux
+        .record_local_folder_mutation(VaultFolder {
+            folder_id: "root".to_owned(),
+            parent_id: None,
+            name: "Main".to_owned(),
+            is_main_root: true,
+            created_at_epoch_ms: 1_000,
+            updated_at_epoch_ms: 1_000,
+            is_deleted: false,
+            modified_by_device_id: "device-linux".to_owned(),
+        })
+        .unwrap();
+    linux
+        .record_local_file_mutation(VaultFile {
+            file_id: "f-minio-1".to_owned(),
+            folder_id: "root".to_owned(),
+            blob_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            encrypted_dek_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            display_name: "minio-sync-secret.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            plain_size_bytes: 512,
+            encrypted_size_bytes: 560,
+            chunk_size_bytes: ciphersilo_core::constants::PLAINTEXT_CHUNK_SIZE_BYTES,
+            content_hash_hex: "abcd".to_owned(),
+            original_created_at_epoch_ms: 1_000,
+            updated_at_epoch_ms: 2_000,
+            is_deleted: false,
+            local_uri: Some("/home/caleb/minio-sync-secret.pdf".to_owned()),
+            local_presence_state: LocalPresenceState::LocalAndBackedUp,
+            local_last_checked_at_epoch_ms: Some(2_000),
+            has_thumbnail: false,
+            thumb_encrypted_size_bytes: None,
+        })
+        .unwrap();
+    linux.sync_cycle(&mk).await.unwrap();
+    linux
+        .publish_device_profile(
+            &mk,
+            DeviceProfile {
+                device_id: "device-linux".to_owned(),
+                friendly_name: "Fedora Workstation".to_owned(),
+                app_version: "0.1.0".to_owned(),
+                last_sync_epoch_ms: 2_000,
+                total_class_a_ops: 2,
+                total_class_b_ops: 4,
+                total_bytes_up: 1_024,
+                total_bytes_down: 512,
+                platform: String::new(),
+                first_connected_at_epoch_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Android pulls, writes a rename + Android device profile, and Linux writes a snapshot.
+    android.pull_remote_changes(&mk).await.unwrap();
+    assert_eq!(android_store.get_all_active_files().unwrap().len(), 1);
+    assert_eq!(
+        android_store
+            .get_file_record_by_id("f-minio-1")
+            .unwrap()
+            .unwrap()
+            .file
+            .local_presence_state,
+        LocalPresenceState::CloudOnly
+    );
+
+    android
+        .record_local_file_mutation(VaultFile {
+            display_name: "renamed-on-android.pdf".to_owned(),
+            updated_at_epoch_ms: 9_999_999_999_999,
+            ..android_store
+                .get_file_record_by_id("f-minio-1")
+                .unwrap()
+                .unwrap()
+                .file
+        })
+        .unwrap();
+    android.sync_cycle(&mk).await.unwrap();
+    android
+        .publish_device_profile(
+            &mk,
+            DeviceProfile {
+                device_id: "device-android".to_owned(),
+                friendly_name: "Pixel".to_owned(),
+                app_version: "1.0.1".to_owned(),
+                last_sync_epoch_ms: 3_000,
+                total_class_a_ops: 1,
+                total_class_b_ops: 2,
+                total_bytes_up: 512,
+                total_bytes_down: 512,
+                platform: "Android".to_owned(),
+                first_connected_at_epoch_ms: 3_000,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Linux pulls (now 2 uncompacted journals -> triggers snapshot) and pulls device profiles.
+    let linux_sync = linux.sync_cycle(&mk).await.unwrap();
+    assert!(linux_sync.created_snapshot_id.is_some());
+    assert_eq!(
+        linux_store
+            .get_file_record_by_id("f-minio-1")
+            .unwrap()
+            .unwrap()
+            .file
+            .display_name,
+        "renamed-on-android.pdf"
+    );
+    assert_eq!(
+        linux_store
+            .get_file_record_by_id("f-minio-1")
+            .unwrap()
+            .unwrap()
+            .file
+            .local_uri
+            .as_deref(),
+        Some("/home/caleb/minio-sync-secret.pdf")
+    );
+
+    let profiles = android.pull_device_profiles(&mk).await.unwrap();
+    assert_eq!(profiles.len(), 2);
+    let linux_profile = profiles
+        .iter()
+        .find(|p| p.device_id == "device-linux")
+        .unwrap();
+    assert_eq!(linux_profile.platform, current_desktop_platform());
+
+    // Zero wire violations (no If-Match / If-None-Match).
+    let violations = check_wire_violations(&observed.lock().unwrap());
+    assert!(
+        violations.is_empty(),
+        "wire policy violations: {violations:?}"
+    );
+
+    // Cleanup all bucket objects and bucket itself.
+    let mut keys_to_delete = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let page = provider
+            .list_objects("", 1000, token.as_deref())
+            .await
+            .unwrap();
+        for obj in page.objects {
+            keys_to_delete.push(obj.key);
+        }
+        if page.is_truncated {
+            token = page.next_continuation_token;
+        } else {
+            break;
+        }
+    }
+    if !keys_to_delete.is_empty() {
+        let _ = provider.delete_objects(&keys_to_delete).await;
+    }
     let _ = signed_bucket_admin_request(
         &admin_client,
         &endpoint,
