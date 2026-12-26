@@ -165,13 +165,17 @@ pub fn thumb_object_key(blob_id: &str) -> Result<String, CoreError> {
 /// Builds the per-device append-only journal object key with 12-digit zero-padded sequence.
 pub fn journal_object_key(device_id: &str, sequence_number: u64) -> Result<String, CoreError> {
     validate_device_id(device_id)?;
-    Ok(format!("{JOURNALS_PREFIX}{device_id}/{sequence_number:012}.enc"))
+    Ok(format!(
+        "{JOURNALS_PREFIX}{device_id}/{sequence_number:012}.enc"
+    ))
 }
 
 /// Builds the encrypted snapshot object key.
 pub fn snapshot_object_key(timestamp_epoch_ms: u64, device_id: &str) -> Result<String, CoreError> {
     validate_device_id(device_id)?;
-    Ok(format!("{SNAPSHOTS_PREFIX}{timestamp_epoch_ms}-{device_id}.enc"))
+    Ok(format!(
+        "{SNAPSHOTS_PREFIX}{timestamp_epoch_ms}-{device_id}.enc"
+    ))
 }
 
 /// Builds the encrypted device profile object key.
