@@ -615,10 +615,11 @@ fn secret_types_redact_debug_output() {
 
     let init = create_vault_envelope("dbg-vault", "Passphrase#1234", 1).unwrap();
     let init_dbg = format!("{init:?}");
-    for word in &init.recovery_mnemonic_words {
-        assert!(!init_dbg.contains(word));
-    }
-    assert!(init_dbg.contains("<redacted>"));
+    let expected_init_dbg = format!(
+        "VaultInitializationResult {{ summary: {:?}, master_key: \"<redacted>\", recovery_mnemonic_words: \"<redacted>\" }}",
+        init.summary
+    );
+    assert_eq!(init_dbg, expected_init_dbg);
 }
 
 #[test]
