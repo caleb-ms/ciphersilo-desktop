@@ -266,6 +266,8 @@ export const ipc = {
 
   listVaultContents: (parentFolderId: string | null) =>
     invoke<VaultContentsDto>("list_vault_contents", { parentFolderId }),
+  searchVault: (query: string) =>
+    invoke<VaultContentsDto>("search_vault", { query }),
   createFolder: (parentId: string | null, name: string) =>
     invoke<VaultFolderDto>("create_folder", { parentId, name }),
   renameFolder: (folderId: string, newName: string) =>

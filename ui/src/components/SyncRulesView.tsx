@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   FolderPlus,
   FolderSearch,
@@ -6,7 +6,12 @@ import {
   Play,
   Trash2,
 } from "lucide-react";
-import { errorMessage } from "../lib/helpers";
+import {
+  buildFolderTree,
+  defaultLocalFolderPlaceholder,
+  errorMessage,
+  getFolderPath,
+} from "../lib/helpers";
 import {
   ipc,
   type BackupRuleDto,
@@ -17,12 +22,13 @@ import {
 
 interface SyncRulesViewProps {
   syncVersion: number;
+  platform?: string | null;
   onToast: (message: string, kind?: "info" | "success" | "error") => void;
 }
 
 const MAIN_ROOT_FOLDER_ID = "main-root";
 
-export function SyncRulesView({ syncVersion, onToast }: SyncRulesViewProps) {
+export function SyncRulesView({ syncVersion, platform, onToast }: SyncRulesViewProps) {
   const [rules, setRules] = useState<BackupRuleDto[]>([]);
   const [folders, setFolders] = useState<VaultFolderDto[]>([]);
   const [selectedFolderPath, setSelectedFolderPath] = useState("");
@@ -52,8 +58,9 @@ export function SyncRulesView({ syncVersion, onToast }: SyncRulesViewProps) {
     void load();
   }, [load, syncVersion]);
 
-  const folderNameById = (id: string) =>
-    folders.find((f) => f.folderId === id)?.name ?? "Main";
+  const folderTree = useMemo(() => buildFolderTree(folders), [folders]);
+
+  const folderNameById = (id: string) => getFolderPath(id, folders);
 
   const handlePickRuleDir = async () => {
     const dir = await ipc.pickDirectory("Choose local folder to watch");
@@ -182,7 +189,7 @@ export function SyncRulesView({ syncVersion, onToast }: SyncRulesViewProps) {
                   className="input mono"
                   value={selectedFolderPath}
                   onChange={(e) => setSelectedFolderPath(e.target.value)}
-                  placeholder="/home/you/Pictures"
+                  placeholder={defaultLocalFolderPlaceholder(platform)}
                 />
                 <button
                   type="button"
@@ -202,9 +209,9 @@ export function SyncRulesView({ syncVersion, onToast }: SyncRulesViewProps) {
                 value={targetFolderId}
                 onChange={(e) => setTargetFolderId(e.target.value)}
               >
-                {folders.map((folder) => (
-                  <option key={folder.folderId} value={folder.folderId}>
-                    {folder.name}
+                {folderTree.map((entry) => (
+                  <option key={entry.folder.folderId} value={entry.folder.folderId}>
+                    {entry.fullPath}
                   </option>
                 ))}
               </select>

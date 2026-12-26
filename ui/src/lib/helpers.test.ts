@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildFolderTree,
   classifyMedia,
+  defaultLocalFolderPlaceholder,
   formatBytes,
   formatCompactRelativeActivity,
+  formatPresenceState,
   formatShortDeviceId,
+  getFolderPath,
   sortConnectedDevices,
 } from "./helpers";
-import type { DeviceProfileDto } from "./ipc";
+import type { DeviceProfileDto, VaultFolderDto } from "./ipc";
 
 describe("classifyMedia", () => {
   it("classifies by MIME type first", () => {
@@ -99,5 +103,113 @@ describe("formatBytes", () => {
     expect(formatBytes(1024)).toBe("1.00 KiB");
     expect(formatBytes(5 * 1024 * 1024)).toBe("5.00 MiB");
     expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe("2.00 GiB");
+  });
+});
+
+describe("formatPresenceState", () => {
+  it("maps known states and falls back cleanly", () => {
+    expect(formatPresenceState("LocalAndBackedUp")).toEqual({
+      label: "Locally saved",
+      tone: "saved",
+    });
+    expect(formatPresenceState("CloudOnly")).toEqual({
+      label: "Cloud only",
+      tone: "cloud",
+    });
+    expect(formatPresenceState("PendingUpload")).toEqual({
+      label: "Pending upload",
+      tone: "pending",
+    });
+    expect(formatPresenceState("Conflict")).toEqual({
+      label: "Conflict",
+      tone: "conflict",
+    });
+    expect(formatPresenceState("UnknownState")).toEqual({
+      label: "UnknownState",
+      tone: "cloud",
+    });
+  });
+});
+
+describe("buildFolderTree and getFolderPath", () => {
+  const makeFolder = (
+    folderId: string,
+    name: string,
+    parentId: string | null,
+    isMainRoot = false,
+  ): VaultFolderDto => ({
+    folderId,
+    parentId,
+    name,
+    isMainRoot,
+    createdAtEpochMs: 1000,
+    updatedAtEpochMs: 2000,
+  });
+
+  it("orders Main root first, nests children alphabetically, and handles tie-breaking", () => {
+    const folders: VaultFolderDto[] = [
+      makeFolder("sub-b", "Beta", "docs"),
+      makeFolder("photos", "photos", "main-root"),
+      makeFolder("docs", "Documents", "main-root"),
+      makeFolder("sub-a2", "alpha", "docs"),
+      makeFolder("sub-a1", "Alpha", "docs"),
+      makeFolder("other-root", "Archive", null),
+      makeFolder("main-root", "Main", null, true),
+    ];
+
+    const tree = buildFolderTree(folders);
+    expect(
+      tree.map((e) => ({ id: e.folder.folderId, depth: e.depth, path: e.fullPath })),
+    ).toEqual([
+      { id: "main-root", depth: 0, path: "Main" },
+      { id: "docs", depth: 1, path: "Main / Documents" },
+      { id: "sub-a1", depth: 2, path: "Main / Documents / Alpha" },
+      { id: "sub-a2", depth: 2, path: "Main / Documents / alpha" },
+      { id: "sub-b", depth: 2, path: "Main / Documents / Beta" },
+      { id: "photos", depth: 1, path: "Main / photos" },
+      { id: "other-root", depth: 0, path: "Archive" },
+    ]);
+
+    expect(getFolderPath("sub-b", folders)).toBe("Main / Documents / Beta");
+    expect(getFolderPath("main-root", folders)).toBe("Main");
+    expect(getFolderPath(null, folders)).toBe("Main");
+    expect(getFolderPath(undefined, folders)).toBe("Main");
+    expect(getFolderPath("missing", folders)).toBe("Main");
+  });
+
+  it("appends unreachable orphans and guards against cycles", () => {
+    const folders: VaultFolderDto[] = [
+      makeFolder("main-root", "Main", null, true),
+      makeFolder("orphan", "Orphan", "missing-parent"),
+      makeFolder("orphan-child", "Child", "orphan"),
+      makeFolder("cyc-a", "CycleA", "cyc-b"),
+      makeFolder("cyc-b", "CycleB", "cyc-a"),
+    ];
+
+    const tree = buildFolderTree(folders);
+    expect(tree.map((e) => ({ id: e.folder.folderId, depth: e.depth }))).toEqual([
+      { id: "main-root", depth: 0 },
+      { id: "orphan", depth: 0 },
+      { id: "orphan-child", depth: 1 },
+      { id: "cyc-a", depth: 0 },
+      { id: "cyc-b", depth: 1 },
+    ]);
+
+    expect(getFolderPath("cyc-a", folders)).toBe("CycleB / CycleA");
+    expect(getFolderPath("orphan-child", folders)).toBe("Orphan / Child");
+  });
+});
+
+describe("defaultLocalFolderPlaceholder", () => {
+  it("returns Windows or POSIX placeholder based on platform", () => {
+    expect(defaultLocalFolderPlaceholder("Windows")).toBe(
+      "C:\\Users\\you\\Pictures",
+    );
+    expect(defaultLocalFolderPlaceholder("windows")).toBe(
+      "C:\\Users\\you\\Pictures",
+    );
+    expect(defaultLocalFolderPlaceholder("Linux")).toBe("~/Pictures");
+    expect(defaultLocalFolderPlaceholder("macOS")).toBe("~/Pictures");
+    expect(defaultLocalFolderPlaceholder(undefined)).toBe("~/Pictures");
   });
 });

@@ -1,4 +1,4 @@
-import type { DeviceProfileDto } from "./ipc";
+import type { DeviceProfileDto, VaultFolderDto } from "./ipc";
 
 export type MediaFilter = "All" | "Photos" | "Videos" | "Audio" | "Files";
 
@@ -150,4 +150,147 @@ export function errorMessage(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
   return "An unexpected error occurred.";
+}
+
+export function formatPresenceState(state: string): {
+  label: string;
+  tone: "saved" | "cloud" | "pending" | "conflict";
+} {
+  switch (state) {
+    case "LocalAndBackedUp":
+      return { label: "Locally saved", tone: "saved" };
+    case "CloudOnly":
+      return { label: "Cloud only", tone: "cloud" };
+    case "PendingUpload":
+      return { label: "Pending upload", tone: "pending" };
+    case "Conflict":
+      return { label: "Conflict", tone: "conflict" };
+    default:
+      return { label: state, tone: "cloud" };
+  }
+}
+
+export interface FolderTreeEntry {
+  folder: VaultFolderDto;
+  depth: number;
+  fullPath: string;
+}
+
+function compareFolders(a: VaultFolderDto, b: VaultFolderDto): number {
+  if (a.isMainRoot !== b.isMainRoot) return a.isMainRoot ? -1 : 1;
+  const nameCmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  if (nameCmp !== 0) return nameCmp;
+  return a.folderId.localeCompare(b.folderId);
+}
+
+/**
+ * Builds a deterministic, cycle-safe DFS folder tree ordering `isMainRoot` first,
+ * then alphabetical case-insensitive siblings (tie-breaking on `folderId`).
+ * Any unreachable orphan folders are appended at depth 0 along with their descendants.
+ */
+export function buildFolderTree(folders: VaultFolderDto[]): FolderTreeEntry[] {
+  const childrenByParent = new Map<string, VaultFolderDto[]>();
+  const roots: VaultFolderDto[] = [];
+
+  for (const folder of folders) {
+    if (folder.isMainRoot || folder.parentId === null) {
+      roots.push(folder);
+    } else {
+      const list = childrenByParent.get(folder.parentId);
+      if (list) {
+        list.push(folder);
+      } else {
+        childrenByParent.set(folder.parentId, [folder]);
+      }
+    }
+  }
+
+  roots.sort(compareFolders);
+  for (const list of childrenByParent.values()) {
+    list.sort(compareFolders);
+  }
+
+  const visited = new Set<string>();
+  const result: FolderTreeEntry[] = [];
+
+  const visit = (folder: VaultFolderDto, depth: number, parentPath: string) => {
+    if (visited.has(folder.folderId)) return;
+    visited.add(folder.folderId);
+    const fullPath = parentPath ? `${parentPath} / ${folder.name}` : folder.name;
+    result.push({ folder, depth, fullPath });
+    const children = childrenByParent.get(folder.folderId);
+    if (children) {
+      for (const child of children) {
+        visit(child, depth + 1, fullPath);
+      }
+    }
+  };
+
+  for (const root of roots) {
+    visit(root, 0, "");
+  }
+
+  // Prefer true orphan roots (whose parentId does not exist) before cycle nodes
+  // so descendants remain nested under their orphan parent.
+  const knownIds = new Set(folders.map((f) => f.folderId));
+  const orphanRoots = folders
+    .filter(
+      (f) => !visited.has(f.folderId) && f.parentId !== null && !knownIds.has(f.parentId),
+    )
+    .sort(compareFolders);
+  for (const orphan of orphanRoots) {
+    visit(orphan, 0, "");
+  }
+
+  const remaining = folders
+    .filter((f) => !visited.has(f.folderId))
+    .sort(compareFolders);
+  for (const node of remaining) {
+    visit(node, 0, "");
+  }
+
+  return result;
+}
+
+/**
+ * Resolves a folder ID to its `" / "`-joined display path, guarded against cycles.
+ * Returns `"Main"` when `folderId` is null, undefined, or missing.
+ */
+export function getFolderPath(
+  folderId: string | null | undefined,
+  folders: VaultFolderDto[],
+): string {
+  if (!folderId) return "Main";
+  const byId = new Map(folders.map((f) => [f.folderId, f]));
+  let cursor = byId.get(folderId);
+  if (!cursor) return "Main";
+
+  const seen = new Set<string>();
+  const segments: string[] = [];
+  while (cursor && !seen.has(cursor.folderId)) {
+    seen.add(cursor.folderId);
+    segments.unshift(cursor.name);
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  return segments.join(" / ");
+}
+
+/**
+ * Returns an OS-appropriate example path for the local folder rule input placeholder.
+ */
+export function defaultLocalFolderPlaceholder(
+  platform?: string | null,
+): string {
+  const normalized = platform?.trim().toLowerCase();
+  if (normalized === "windows") {
+    return "C:\\Users\\you\\Pictures";
+  }
+  if (
+    !normalized &&
+    typeof navigator !== "undefined" &&
+    /win/i.test(navigator.userAgent)
+  ) {
+    return "C:\\Users\\you\\Pictures";
+  }
+  return "~/Pictures";
 }
