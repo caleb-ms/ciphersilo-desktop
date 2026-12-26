@@ -43,6 +43,8 @@ pub struct BootstrapState {
     pub friendly_name: Option<String>,
     pub download_dir: String,
     pub theme_mode: String,
+    pub minimize_to_tray: bool,
+    pub notifications_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -433,6 +435,8 @@ pub struct SettingsDto {
     pub vault_id: Option<String>,
     pub download_dir: String,
     pub theme_mode: String,
+    pub minimize_to_tray: bool,
+    pub notifications_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

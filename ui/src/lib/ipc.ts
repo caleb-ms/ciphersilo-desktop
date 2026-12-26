@@ -35,6 +35,8 @@ export interface BootstrapState {
   friendlyName: string | null;
   downloadDir: string;
   themeMode: ThemeMode;
+  minimizeToTray: boolean;
+  notificationsEnabled: boolean;
 }
 
 export interface ConnectRequest {
@@ -201,6 +203,8 @@ export interface SettingsDto {
   vaultId: string | null;
   downloadDir: string;
   themeMode: ThemeMode;
+  minimizeToTray: boolean;
+  notificationsEnabled: boolean;
 }
 
 export interface ReconciliationResultDto {
@@ -305,6 +309,8 @@ export const ipc = {
     downloadDir?: string;
     themeMode?: ThemeMode;
     friendlyName?: string;
+    minimizeToTray?: boolean;
+    notificationsEnabled?: boolean;
   }) => invoke<SettingsDto>("update_settings", settings),
   rotatePassphrase: (newPassphrase: string) =>
     invoke<void>("rotate_passphrase", { newPassphrase }),

@@ -1,0 +1,312 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Typecheck, test, and build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Assert ciphersilo-core dependency boundary
+        run: |
+          if cargo tree -p ciphersilo-core | grep -qiE 'tauri|openssl|libdbus-sys'; then
+            echo "ERROR: forbidden dependency in ciphersilo-core"
+            exit 1
+          fi
+
+      - name: Start disposable MinIO container
+        run: |
+          docker run -d --name ciphersilo-minio \
+            -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            cgr.dev/chainguard/minio:latest server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+              echo "MinIO is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "MinIO failed to become ready within 30s"
+          docker logs ciphersilo-minio || true
+          exit 1
+
+      - name: Run workspace tests
+        env:
+          CIPHERSILO_REQUIRE_MINIO: "true"
+        run: cargo test --workspace
+
+  build-linux:
+    name: Build Linux (AppImage, deb, rpm)
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Compute release version
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Tauri v2 Linux bundler dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            patchelf \
+            rpm
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Tauri Linux bundles
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx --yes @tauri-apps/cli@2 build --bundles appimage,deb,rpm
+
+      - name: Stage versioned Linux artifacts
+        run: |
+          mkdir -p dist
+
+          mapfile -t appimages < <(find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage')
+          if [[ "${#appimages[@]}" -ne 1 ]]; then
+            echo "ERROR: expected exactly 1 AppImage, found ${#appimages[@]}"
+            exit 1
+          fi
+          cp "${appimages[0]}" "dist/ciphersilo-desktop-${VERSION}-linux-x86_64.AppImage"
+
+          mapfile -t debs < <(find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb')
+          if [[ "${#debs[@]}" -ne 1 ]]; then
+            echo "ERROR: expected exactly 1 deb, found ${#debs[@]}"
+            exit 1
+          fi
+          cp "${debs[0]}" "dist/ciphersilo-desktop-${VERSION}-linux-amd64.deb"
+
+          mapfile -t rpms < <(find target/release/bundle/rpm -maxdepth 1 -type f -name '*.rpm')
+          if [[ "${#rpms[@]}" -ne 1 ]]; then
+            echo "ERROR: expected exactly 1 rpm, found ${#rpms[@]}"
+            exit 1
+          fi
+          cp "${rpms[0]}" "dist/ciphersilo-desktop-${VERSION}-linux-x86_64.rpm"
+
+          ls -lh dist/
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ciphersilo-linux
+          path: dist/
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (msi, nsis)
+    needs: verify
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Compute release version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME.StartsWith("v")) {
+            "VERSION=$($env:GITHUB_REF_NAME)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            $short = $env:GITHUB_SHA.Substring(0, 7)
+            "VERSION=dev-$short" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Tauri Windows bundles
+        shell: pwsh
+        run: npx --yes @tauri-apps/cli@2 build --bundles msi,nsis
+
+      - name: Stage versioned Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $msis = @(Get-ChildItem -Path "target/release/bundle/msi" -Filter "*.msi" -File)
+          if ($msis.Count -ne 1) {
+            throw "Expected exactly 1 MSI, found $($msis.Count)"
+          }
+          Copy-Item $msis[0].FullName "dist/ciphersilo-desktop-$($env:VERSION)-windows-x64.msi"
+
+          $exes = @(Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*.exe" -File)
+          if ($exes.Count -ne 1) {
+            throw "Expected exactly 1 NSIS setup exe, found $($exes.Count)"
+          }
+          Copy-Item $exes[0].FullName "dist/ciphersilo-desktop-$($env:VERSION)-windows-x64-setup.exe"
+
+          Get-ChildItem -Path dist/ | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ciphersilo-windows
+          path: dist/
+          if-no-files-found: error
+
+  package-and-release:
+    name: Package SHA256SUMS and publish release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Compute release version
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ciphersilo-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify all 5 installers and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          expected=(
+            "dist/ciphersilo-desktop-${VERSION}-linux-x86_64.AppImage"
+            "dist/ciphersilo-desktop-${VERSION}-linux-amd64.deb"
+            "dist/ciphersilo-desktop-${VERSION}-linux-x86_64.rpm"
+            "dist/ciphersilo-desktop-${VERSION}-windows-x64.msi"
+            "dist/ciphersilo-desktop-${VERSION}-windows-x64-setup.exe"
+          )
+          for f in "${expected[@]}"; do
+            if [[ ! -s "$f" ]]; then
+              echo "ERROR: missing or empty artifact: $f"
+              ls -la dist/
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum ciphersilo-desktop-* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: ciphersilo-desktop-release
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ciphersilo-desktop-*
+            dist/SHA256SUMS.txt

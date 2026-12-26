@@ -32,6 +32,7 @@ use crate::dto::{
     RuleBackupResultDto, SettingsDto, SyncCycleResultDto, TransferTaskDto, UsageSummaryDto,
     VaultContentsDto, VaultFileDto, VaultFolderDto,
 };
+use crate::notify::{format_sync_error_notification, send_notification_if_enabled};
 use crate::state::{build_storage_provider, config_path, credentials_key, staging_dir, AppState};
 
 fn default_friendly_name() -> String {
@@ -100,6 +101,8 @@ fn build_bootstrap_state(
         theme_mode: config
             .map(|c| c.theme_mode.clone())
             .unwrap_or_else(|| "system".to_owned()),
+        minimize_to_tray: config.map(|c| c.minimize_to_tray).unwrap_or(true),
+        notifications_enabled: config.map(|c| c.notifications_enabled).unwrap_or(true),
     }
 }
 
@@ -168,6 +171,8 @@ fn settings_from_config(config: Option<&DesktopConfig>) -> SettingsDto {
         theme_mode: config
             .map(|c| c.theme_mode.clone())
             .unwrap_or_else(|| "system".to_owned()),
+        minimize_to_tray: config.map(|c| c.minimize_to_tray).unwrap_or(true),
+        notifications_enabled: config.map(|c| c.notifications_enabled).unwrap_or(true),
     }
 }
 
@@ -227,7 +232,7 @@ pub async fn try_auto_unlock(state: State<'_, AppState>) -> Result<bool, String>
     if sync_ok {
         session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
     }
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
     Ok(true)
 }
 
@@ -300,6 +305,14 @@ pub async fn probe_and_connect(
             .as_ref()
             .map(|c| c.theme_mode.clone())
             .unwrap_or_else(|| "system".to_owned()),
+        minimize_to_tray: existing_cfg
+            .as_ref()
+            .map(|c| c.minimize_to_tray)
+            .unwrap_or(true),
+        notifications_enabled: existing_cfg
+            .as_ref()
+            .map(|c| c.notifications_enabled)
+            .unwrap_or(true),
     };
 
     let storage =
@@ -385,7 +398,7 @@ pub async fn init_vault(
     }
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
 
     Ok(InitVaultResultDto {
         vault_id: outcome.summary.vault_id,
@@ -437,7 +450,7 @@ pub async fn unlock_with_passphrase(
     }
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
     Ok(build_bootstrap_state(&state, session.config.as_ref(), true))
 }
 
@@ -483,7 +496,7 @@ pub async fn unlock_with_recovery(
     }
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
     Ok(build_bootstrap_state(&state, session.config.as_ref(), true))
 }
 
@@ -510,6 +523,12 @@ pub async fn disconnect_bucket(state: State<'_, AppState>) -> Result<(), String>
     session.storage = None;
     session.config = None;
     session.last_sync_epoch_ms = None;
+    session.sync_paused = false;
+    drop(session);
+
+    state.set_minimize_to_tray(true);
+    state.set_notifications_enabled(true);
+    state.set_tray_pause_label(false);
 
     let cfg_path = config_path(&state.paths);
     if cfg_path.exists() {
@@ -558,7 +577,10 @@ pub async fn get_dashboard_snapshot(
 }
 
 #[tauri::command]
-pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncCycleResultDto, String> {
+pub async fn sync_now(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncCycleResultDto, String> {
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
@@ -566,10 +588,14 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncCycleResultDto, 
             .map_err(|err| sanitize_error(&err))?
     };
 
-    let result = service
-        .sync_now(&mk)
-        .await
-        .map_err(|err| sanitize_error(&err))?;
+    let result = match service.sync_now(&mk).await {
+        Ok(res) => res,
+        Err(err) => {
+            let (title, body) = format_sync_error_notification();
+            send_notification_if_enabled(&app, state.notifications_enabled(), &title, &body);
+            return Err(sanitize_error(&err));
+        }
+    };
     let now = Utc::now().timestamp_millis();
     let mut session = state.session.lock().await;
     session.last_sync_epoch_ms = Some(now);
@@ -580,8 +606,10 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncCycleResultDto, 
 pub async fn set_sync_paused(state: State<'_, AppState>, paused: bool) -> Result<bool, String> {
     let mut session = state.session.lock().await;
     session.sync_paused = paused;
-    session.restart_watcher();
-    Ok(session.sync_paused)
+    session.restart_watcher(state.watcher_notify.clone());
+    drop(session);
+    state.set_tray_pause_label(paused);
+    Ok(paused)
 }
 
 #[tauri::command]
@@ -975,7 +1003,7 @@ pub async fn add_backup_rule(
     store
         .upsert_backup_rule(&rule)
         .map_err(|err| sanitize_error(&err))?;
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
     Ok(BackupRuleDto::from(rule))
 }
 
@@ -1000,7 +1028,7 @@ pub async fn toggle_backup_rule(
     store
         .upsert_backup_rule(&rule)
         .map_err(|err| sanitize_error(&err))?;
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
     Ok(BackupRuleDto::from(rule))
 }
 
@@ -1014,12 +1042,13 @@ pub async fn delete_backup_rule(state: State<'_, AppState>, rule_id: String) -> 
     store
         .delete_backup_rule(&rule_id)
         .map_err(|err| sanitize_error(&err))?;
-    session.restart_watcher();
+    session.restart_watcher(state.watcher_notify.clone());
     Ok(())
 }
 
 #[tauri::command]
 pub async fn run_backup_rules_now(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RuleBackupResultDto, String> {
     let (service, mk, _store, _cfg) = {
@@ -1029,10 +1058,17 @@ pub async fn run_backup_rules_now(
             .map_err(|err| sanitize_error(&err))?
     };
 
-    let summary = service
+    let summary = match service
         .sync_backup_rules(&mk, &staging_dir(&state.paths))
         .await
-        .map_err(|err| sanitize_error(&err))?;
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let (title, body) = format_sync_error_notification();
+            send_notification_if_enabled(&app, state.notifications_enabled(), &title, &body);
+            return Err(sanitize_error(&err));
+        }
+    };
     Ok(RuleBackupResultDto::from(summary))
 }
 
@@ -1102,6 +1138,8 @@ pub async fn update_settings(
     download_dir: Option<String>,
     theme_mode: Option<String>,
     friendly_name: Option<String>,
+    minimize_to_tray: Option<bool>,
+    notifications_enabled: Option<bool>,
 ) -> Result<SettingsDto, String> {
     let mut session = state.session.lock().await;
     if let Some(cfg) = session.config.as_mut() {
@@ -1123,8 +1161,23 @@ pub async fn update_settings(
                 cfg.friendly_name = trimmed.to_owned();
             }
         }
+        if let Some(min_tray) = minimize_to_tray {
+            cfg.minimize_to_tray = min_tray;
+            state.set_minimize_to_tray(min_tray);
+        }
+        if let Some(notif) = notifications_enabled {
+            cfg.notifications_enabled = notif;
+            state.set_notifications_enabled(notif);
+        }
         cfg.save(&config_path(&state.paths))
             .map_err(|err| sanitize_error(&err))?;
+    } else {
+        if let Some(min_tray) = minimize_to_tray {
+            state.set_minimize_to_tray(min_tray);
+        }
+        if let Some(notif) = notifications_enabled {
+            state.set_notifications_enabled(notif);
+        }
     }
     Ok(settings_from_config(session.config.as_ref()))
 }
