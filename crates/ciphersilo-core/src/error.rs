@@ -21,4 +21,31 @@ pub enum CoreError {
 
     #[error("unsupported manifest record type byte: 0x{0:02x}")]
     UnknownRecordType(u8),
+
+    #[error("wrong passphrase or recovery key")]
+    WrongPassphraseOrKey,
+
+    #[error("invalid 24-word BIP39 recovery mnemonic")]
+    InvalidMnemonic,
+
+    #[error("malformed header or envelope")]
+    MalformedHeader,
+
+    #[error("authentication failed")]
+    AuthenticationFailed,
+
+    #[error("unexpected end of encrypted stream")]
+    UnexpectedTruncation,
+
+    #[error("unsupported vault format version: {0}")]
+    UnsupportedVaultVersion(u32),
+
+    #[error("invalid Argon2id parameters: {0}")]
+    InvalidArgon2Params(String),
+
+    #[error("I/O error: {0}")]
+    Io(String),
+
+    #[error("internal crypto error: {0}")]
+    Internal(String),
 }

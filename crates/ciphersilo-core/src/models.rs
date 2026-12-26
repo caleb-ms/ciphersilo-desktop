@@ -44,7 +44,7 @@ impl ManifestRecordType {
 /// Note: Android parses `vault.json` with `ignoreUnknownKeys = false`, so Desktop must
 /// emit only these exact top-level and nested camelCase fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VaultEnvelopeDto {
     pub version: u32,
     pub vault_id: String,
@@ -57,7 +57,7 @@ pub struct VaultEnvelopeDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KdfParamsDto {
     pub algorithm: String,
     pub ops_limit: u64,
@@ -67,14 +67,14 @@ pub struct KdfParamsDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PassphraseWrapDto {
     pub nonce_base64: String,
     pub ciphertext_base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecoveryWrapDto {
     pub kdf: String,
     pub salt_base64: String,
