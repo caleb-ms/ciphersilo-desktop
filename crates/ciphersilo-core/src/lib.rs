@@ -11,3 +11,4 @@ pub mod keyring;
 pub mod models;
 pub mod storage;
 pub mod sync;
+pub mod vault;

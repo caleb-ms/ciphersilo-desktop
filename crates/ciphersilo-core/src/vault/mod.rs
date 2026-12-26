@@ -1,0 +1,1082 @@
+//! Reusable vault orchestration service shared by `ciphersilo-cli` and the Tauri v2 shell.
+//!
+//! Coordinates cryptography, S3 storage, local SQLite indexing, journal sync, device profiles,
+//! and OS secret storage without any Tauri or UI dependencies.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use blake3::Hasher;
+use bytes::Bytes;
+use chrono::Utc;
+use directories::UserDirs;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::constants::{
+    blob_object_key, thumb_object_key, PLAINTEXT_CHUNK_SIZE_BYTES, VAULT_METADATA_KEY,
+};
+use crate::crypto::{
+    create_vault_envelope, decrypt_blob_stream, encrypt_blob_stream, generate_blob_id,
+    parse_vault_summary, rotate_passphrase as crypto_rotate_passphrase,
+    unlock_with_passphrase as crypto_unlock_with_passphrase,
+    unlock_with_recovery_key as crypto_unlock_with_recovery_key, unwrap_file_dek, wrap_file_dek,
+    FileDek, MasterKey, VaultEnvelopeSummary,
+};
+use crate::db::VaultLocalStore;
+use crate::error::CoreError;
+use crate::keyring::{delete_master_key, master_key_secret_key, store_master_key, SecretStore};
+use crate::models::{
+    current_desktop_platform, AddressingStyle, BucketConfig, DeviceProfile, LocalPresenceState,
+    LocalReconciliationSummary, ProviderPreset, StorageCredentials, UsageSummary, UsageTimeframe,
+    VaultFile, VaultFolder,
+};
+use crate::storage::{ResumableMultipartUploader, StorageProvider};
+use crate::sync::{
+    JournalSyncEngine, LocalReconciliationEngine, PullSummary, SyncCycleResult,
+    DEFAULT_COMPACTION_THRESHOLD,
+};
+
+/// Canonical folder ID for the vault's immutable root folder, matching Android `VaultBootstrapper.kt`.
+pub const MAIN_ROOT_FOLDER_ID: &str = "main-root";
+
+const JSON_CONTENT_TYPE: &str = "application/json";
+const DEFAULT_THEME_MODE: &str = "system";
+
+fn default_theme_mode() -> String {
+    DEFAULT_THEME_MODE.to_owned()
+}
+
+fn default_download_dir() -> PathBuf {
+    DesktopConfig::default_download_dir()
+}
+
+/// Non-secret desktop configuration persisted at `<config_dir>/config.json`.
+///
+/// S3 credentials and cached master keys are NEVER stored in this struct or file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopConfig {
+    pub preset: ProviderPreset,
+    pub endpoint_url: String,
+    pub bucket_name: String,
+    pub region: String,
+    pub addressing_style: AddressingStyle,
+    pub device_id: String,
+    pub friendly_name: String,
+    pub vault_id: Option<String>,
+    #[serde(default = "default_download_dir")]
+    pub download_dir: PathBuf,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+}
+
+impl DesktopConfig {
+    /// Returns the default download folder (`~/Downloads/CipherSilo`).
+    pub fn default_download_dir() -> PathBuf {
+        if let Some(user_dirs) = UserDirs::new() {
+            if let Some(downloads) = user_dirs.download_dir() {
+                return downloads.join("CipherSilo");
+            }
+            return user_dirs.home_dir().join("Downloads").join("CipherSilo");
+        }
+        PathBuf::from("CipherSilo")
+    }
+
+    /// Loads `config.json` from `path`.
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to read config file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        serde_json::from_str(&raw).map_err(|err| {
+            CoreError::InvalidConfig(format!(
+                "failed to parse config file '{}': {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Atomically writes `config.json` via a sibling temp file, `sync_all`, and rename.
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to create config directory '{}': {err}",
+                parent.display()
+            ))
+        })?;
+
+        let payload = serde_json::to_string_pretty(self).map_err(|err| {
+            CoreError::InvalidConfig(format!("failed to serialize config: {err}"))
+        })?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.json");
+        let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+        let guard = TempFileGuard::new(tmp_path.clone());
+
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create temp config '{}': {err}",
+                        tmp_path.display()
+                    ))
+                })?;
+            file.write_all(payload.as_bytes()).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to write temp config '{}': {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            file.write_all(b"\n").map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to finalize temp config '{}': {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            file.sync_all().map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to sync temp config '{}': {err}",
+                    tmp_path.display()
+                ))
+            })?;
+        }
+
+        fs::rename(&tmp_path, path).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to atomically replace config '{}': {err}",
+                path.display()
+            ))
+        })?;
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Combines this non-secret config with in-memory credentials into a [`BucketConfig`].
+    pub fn to_bucket_config(&self, credentials: StorageCredentials) -> BucketConfig {
+        BucketConfig {
+            preset: self.preset,
+            endpoint_url: self.endpoint_url.clone(),
+            bucket_name: self.bucket_name.clone(),
+            region: self.region.clone(),
+            addressing_style: self.addressing_style,
+            credentials,
+        }
+    }
+}
+
+/// Outcome of probing a bucket for reachability and existing `vault.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultProbeOutcome {
+    pub bucket_reachable: bool,
+    pub existing_vault_detected: bool,
+    pub summary: Option<VaultEnvelopeSummary>,
+}
+
+/// Outcome of initializing a new vault in an empty bucket.
+pub struct VaultInitOutcome {
+    pub summary: VaultEnvelopeSummary,
+    pub master_key: MasterKey,
+    pub recovery_mnemonic_words: Vec<String>,
+    pub main_root_folder: VaultFolder,
+}
+
+impl fmt::Debug for VaultInitOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultInitOutcome")
+            .field("summary", &self.summary)
+            .field("master_key", &"<redacted>")
+            .field("recovery_mnemonic_words", &"<redacted>")
+            .field("main_root_folder", &self.main_root_folder)
+            .finish()
+    }
+}
+
+/// Outcome of unlocking an existing vault via passphrase or 24-word recovery mnemonic.
+pub struct VaultUnlockOutcome {
+    pub summary: VaultEnvelopeSummary,
+    pub master_key: MasterKey,
+    pub pull_summary: PullSummary,
+}
+
+impl fmt::Debug for VaultUnlockOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultUnlockOutcome")
+            .field("summary", &self.summary)
+            .field("master_key", &"<redacted>")
+            .field("pull_summary", &self.pull_summary)
+            .finish()
+    }
+}
+
+/// Outcome of downloading and verifying a vault file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadOutcome {
+    pub file_id: String,
+    pub display_name: String,
+    pub destination: PathBuf,
+    pub plain_size_bytes: u64,
+    pub blake3_hash_hex: String,
+}
+
+/// Pure-Rust vault orchestration service shared across CLI and desktop UI.
+pub struct VaultService {
+    storage: Arc<dyn StorageProvider>,
+    local_store: Arc<dyn VaultLocalStore>,
+    secret_store: Arc<dyn SecretStore>,
+    local_device_id: String,
+    app_version: String,
+    compaction_threshold: usize,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl VaultService {
+    pub fn new(
+        storage: Arc<dyn StorageProvider>,
+        local_store: Arc<dyn VaultLocalStore>,
+        secret_store: Arc<dyn SecretStore>,
+        local_device_id: impl Into<String>,
+        app_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            storage,
+            local_store,
+            secret_store,
+            local_device_id: local_device_id.into(),
+            app_version: app_version.into(),
+            compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            clock: Arc::new(|| Utc::now().timestamp_millis()),
+        }
+    }
+
+    pub fn with_compaction_threshold(mut self, threshold: usize) -> Self {
+        self.compaction_threshold = threshold;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn local_device_id(&self) -> &str {
+        &self.local_device_id
+    }
+
+    pub fn journal_engine(&self) -> JournalSyncEngine {
+        JournalSyncEngine::new(
+            self.storage.clone(),
+            self.local_store.clone(),
+            self.local_device_id.clone(),
+        )
+        .with_compaction_threshold(self.compaction_threshold)
+        .with_clock(self.clock.clone())
+    }
+
+    /// Probes the bucket and, if `vault.json` exists, downloads and parses its non-secret summary.
+    pub async fn probe_bucket(&self) -> Result<VaultProbeOutcome, CoreError> {
+        let probe = self.storage.probe_bucket().await?;
+        if !probe.existing_vault_detected {
+            return Ok(VaultProbeOutcome {
+                bucket_reachable: probe.bucket_reachable,
+                existing_vault_detected: false,
+                summary: None,
+            });
+        }
+
+        let vault_json = self.fetch_vault_json().await?;
+        let summary = parse_vault_summary(&vault_json)?;
+        Ok(VaultProbeOutcome {
+            bucket_reachable: true,
+            existing_vault_detected: true,
+            summary: Some(summary),
+        })
+    }
+
+    /// Initializes a brand-new vault on an empty bucket.
+    ///
+    /// Hard safety guard: returns [`CoreError::VaultAlreadyExists`] if `vault.json` is already
+    /// present, never overwriting an existing vault.
+    pub async fn init_new_vault(
+        &self,
+        passphrase: &str,
+        device_friendly_name: &str,
+        cache_master_key: bool,
+    ) -> Result<VaultInitOutcome, CoreError> {
+        if self
+            .storage
+            .head_object(VAULT_METADATA_KEY)
+            .await?
+            .is_some()
+        {
+            return Err(CoreError::VaultAlreadyExists);
+        }
+
+        let now = (self.clock)();
+        let vault_id = Uuid::new_v4().to_string();
+        let init = create_vault_envelope(&vault_id, passphrase, now)?;
+
+        self.storage
+            .put_object(
+                VAULT_METADATA_KEY,
+                JSON_CONTENT_TYPE,
+                Bytes::from(init.vault_json_utf8.into_bytes()),
+            )
+            .await?;
+
+        let main_root_folder = VaultFolder {
+            folder_id: MAIN_ROOT_FOLDER_ID.to_owned(),
+            parent_id: None,
+            name: "Main".to_owned(),
+            is_main_root: true,
+            created_at_epoch_ms: now,
+            updated_at_epoch_ms: now,
+            is_deleted: false,
+            modified_by_device_id: self.local_device_id.clone(),
+        };
+
+        let engine = self.journal_engine();
+        engine.record_local_folder_mutation(main_root_folder.clone())?;
+        engine.flush_pending_journal(&init.master_key).await?;
+
+        let profile = self.build_local_device_profile(device_friendly_name, now)?;
+        engine
+            .publish_device_profile(&init.master_key, profile)
+            .await?;
+
+        if cache_master_key {
+            store_master_key(
+                self.secret_store.as_ref(),
+                &master_key_secret_key(&init.summary.vault_id),
+                &init.master_key,
+            )?;
+        }
+
+        Ok(VaultInitOutcome {
+            summary: init.summary,
+            master_key: init.master_key,
+            recovery_mnemonic_words: init.recovery_mnemonic_words,
+            main_root_folder,
+        })
+    }
+
+    /// Unlocks an existing vault using its passphrase.
+    pub async fn unlock_with_passphrase(
+        &self,
+        passphrase: &str,
+        device_friendly_name: &str,
+        rebuild_index: bool,
+        cache_master_key: bool,
+    ) -> Result<VaultUnlockOutcome, CoreError> {
+        let vault_json = self.fetch_vault_json().await?;
+        let summary = parse_vault_summary(&vault_json)?;
+        let master_key = crypto_unlock_with_passphrase(&vault_json, passphrase)?;
+        self.finish_unlock(
+            summary,
+            master_key,
+            device_friendly_name,
+            rebuild_index,
+            cache_master_key,
+        )
+        .await
+    }
+
+    /// Unlocks an existing vault using its 24-word BIP39 recovery mnemonic.
+    pub async fn unlock_with_recovery_key(
+        &self,
+        mnemonic_words: &[String],
+        device_friendly_name: &str,
+        rebuild_index: bool,
+        cache_master_key: bool,
+    ) -> Result<VaultUnlockOutcome, CoreError> {
+        let vault_json = self.fetch_vault_json().await?;
+        let summary = parse_vault_summary(&vault_json)?;
+        let master_key = crypto_unlock_with_recovery_key(&vault_json, mnemonic_words)?;
+        self.finish_unlock(
+            summary,
+            master_key,
+            device_friendly_name,
+            rebuild_index,
+            cache_master_key,
+        )
+        .await
+    }
+
+    async fn finish_unlock(
+        &self,
+        summary: VaultEnvelopeSummary,
+        master_key: MasterKey,
+        device_friendly_name: &str,
+        rebuild_index: bool,
+        cache_master_key: bool,
+    ) -> Result<VaultUnlockOutcome, CoreError> {
+        let engine = self.journal_engine();
+        let pull_summary = if rebuild_index {
+            engine.rebuild_local_index_from_bucket(&master_key).await?
+        } else {
+            engine.pull_remote_changes(&master_key).await?
+        };
+
+        // Ensure a main root folder exists even on sparse/freshly created vaults.
+        if self.local_store.get_main_root_folder()?.is_none() {
+            let now = (self.clock)();
+            let main_root = VaultFolder {
+                folder_id: MAIN_ROOT_FOLDER_ID.to_owned(),
+                parent_id: None,
+                name: "Main".to_owned(),
+                is_main_root: true,
+                created_at_epoch_ms: now,
+                updated_at_epoch_ms: now,
+                is_deleted: false,
+                modified_by_device_id: self.local_device_id.clone(),
+            };
+            engine.record_local_folder_mutation(main_root)?;
+            engine.flush_pending_journal(&master_key).await?;
+        }
+
+        // Pull remote device profiles BEFORE publishing ours so existing
+        // `first_connected_at_epoch_ms` is preserved across rebuilds or restarts.
+        let _ = engine.pull_device_profiles(&master_key).await?;
+        let now = (self.clock)();
+        let profile = self.build_local_device_profile(device_friendly_name, now)?;
+        engine.publish_device_profile(&master_key, profile).await?;
+
+        if cache_master_key {
+            store_master_key(
+                self.secret_store.as_ref(),
+                &master_key_secret_key(&summary.vault_id),
+                &master_key,
+            )?;
+        }
+
+        Ok(VaultUnlockOutcome {
+            summary,
+            master_key,
+            pull_summary,
+        })
+    }
+
+    /// Deletes any cached `MasterKey` for `vault_id` from the secret store.
+    pub fn lock(&self, vault_id: &str) -> Result<(), CoreError> {
+        delete_master_key(self.secret_store.as_ref(), &master_key_secret_key(vault_id))
+    }
+
+    /// Rotates the vault passphrase in `vault.json` while preserving `vaultId`,
+    /// `createdAtEpochMs`, `recoveryWrap`, `devices/`, and all encrypted blobs.
+    pub async fn rotate_passphrase(
+        &self,
+        master_key: &MasterKey,
+        new_passphrase: &str,
+    ) -> Result<VaultEnvelopeSummary, CoreError> {
+        let existing_json = self.fetch_vault_json().await?;
+        let updated_json = crypto_rotate_passphrase(&existing_json, master_key, new_passphrase)?;
+        let summary = parse_vault_summary(&updated_json)?;
+        self.storage
+            .put_object(
+                VAULT_METADATA_KEY,
+                JSON_CONTENT_TYPE,
+                Bytes::from(updated_json.into_bytes()),
+            )
+            .await?;
+        Ok(summary)
+    }
+
+    /// Runs a full pull -> flush -> optional snapshot compaction cycle and refreshes device profiles.
+    pub async fn sync_now(&self, master_key: &MasterKey) -> Result<SyncCycleResult, CoreError> {
+        let engine = self.journal_engine();
+        let result = engine.sync_cycle(master_key).await?;
+        let _ = engine.pull_device_profiles(master_key).await?;
+        Ok(result)
+    }
+
+    pub fn list_folders(&self, parent_id: Option<&str>) -> Result<Vec<VaultFolder>, CoreError> {
+        self.local_store.get_active_folders(parent_id)
+    }
+
+    pub fn list_all_folders(&self) -> Result<Vec<VaultFolder>, CoreError> {
+        self.local_store.get_all_active_folders()
+    }
+
+    pub fn list_files(&self, folder_id: Option<&str>) -> Result<Vec<VaultFile>, CoreError> {
+        match folder_id {
+            Some(fid) => self.local_store.get_active_files(fid),
+            None => self.local_store.get_all_active_files(),
+        }
+    }
+
+    /// Creates a new vault folder (defaulting parent to [`MAIN_ROOT_FOLDER_ID`]) and flushes the journal.
+    pub async fn create_folder(
+        &self,
+        master_key: &MasterKey,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<VaultFolder, CoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "folder name must not be empty".to_owned(),
+            ));
+        }
+
+        let now = (self.clock)();
+        let folder = VaultFolder {
+            folder_id: Uuid::new_v4().to_string(),
+            parent_id: Some(parent_id.unwrap_or(MAIN_ROOT_FOLDER_ID).to_owned()),
+            name: trimmed.to_owned(),
+            is_main_root: false,
+            created_at_epoch_ms: now,
+            updated_at_epoch_ms: now,
+            is_deleted: false,
+            modified_by_device_id: self.local_device_id.clone(),
+        };
+
+        let engine = self.journal_engine();
+        engine.record_local_folder_mutation(folder.clone())?;
+        engine.flush_pending_journal(master_key).await?;
+        Ok(folder)
+    }
+
+    /// Streams `local_path` through `CSL1` encryption into `staging_dir`, uploads via single PUT
+    /// (`<= 8,388,672` B) or `~8 MiB` multipart parts, wraps the DEK, and flushes the journal.
+    pub async fn upload_file(
+        &self,
+        master_key: &MasterKey,
+        local_path: &Path,
+        target_folder_id: &str,
+        mime_type: Option<&str>,
+        staging_dir: &Path,
+    ) -> Result<VaultFile, CoreError> {
+        let meta = fs::metadata(local_path).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to stat local file '{}': {err}",
+                local_path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::InvalidConfig(format!(
+                "upload path '{}' is not a regular file",
+                local_path.display()
+            )));
+        }
+
+        let display_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::InvalidConfig(format!(
+                    "upload path '{}' has no filename",
+                    local_path.display()
+                ))
+            })?;
+        let resolved_mime = mime_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| guess_mime_type(local_path).to_owned());
+
+        let now = (self.clock)();
+        let original_created_at_epoch_ms = meta
+            .created()
+            .or_else(|_| meta.modified())
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(now);
+
+        fs::create_dir_all(staging_dir).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to create staging directory '{}': {err}",
+                staging_dir.display()
+            ))
+        })?;
+
+        let blob_id = generate_blob_id()?;
+        let file_dek = FileDek::generate();
+        let file_id = Uuid::new_v4().to_string();
+
+        let staged_path = staging_dir.join(format!("upload-{}.tmp", Uuid::new_v4()));
+        let _staged_guard = TempFileGuard::new(staged_path.clone());
+
+        let src_path = local_path.to_path_buf();
+        let dst_path = staged_path.clone();
+        let blob_id_for_enc = blob_id.clone();
+        let dek_for_enc = file_dek.clone();
+
+        let enc_result = tokio::task::spawn_blocking(move || {
+            let mut plain_file = File::open(&src_path).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to open local file '{}': {err}",
+                    src_path.display()
+                ))
+            })?;
+            let mut enc_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst_path)
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create staging file '{}': {err}",
+                        dst_path.display()
+                    ))
+                })?;
+            let result = encrypt_blob_stream(
+                &blob_id_for_enc,
+                &dek_for_enc,
+                &mut plain_file,
+                &mut enc_file,
+            )?;
+            enc_file
+                .flush()
+                .map_err(|err| CoreError::Io(format!("failed to flush staging file: {err}")))?;
+            Ok::<_, CoreError>(result)
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("encryption task failed: {err}")))??;
+
+        let object_key = blob_object_key(&blob_id)?;
+        let mut async_reader = tokio::fs::File::open(&staged_path).await.map_err(|err| {
+            CoreError::Io(format!(
+                "failed to open staged encrypted file '{}': {err}",
+                staged_path.display()
+            ))
+        })?;
+
+        ResumableMultipartUploader
+            .upload_encrypted_blob(
+                self.storage.as_ref(),
+                &object_key,
+                enc_result.encrypted_size_bytes,
+                &mut async_reader,
+                None,
+                None,
+            )
+            .await?;
+
+        let wrapped_dek = wrap_file_dek(master_key, &file_id, &blob_id, &file_dek)?;
+        let plain_size_bytes = i64::try_from(enc_result.plain_size_bytes).map_err(|_| {
+            CoreError::IntegrityCheckFailed("file size exceeds i64::MAX".to_owned())
+        })?;
+        let encrypted_size_bytes =
+            i64::try_from(enc_result.encrypted_size_bytes).map_err(|_| {
+                CoreError::IntegrityCheckFailed("encrypted file size exceeds i64::MAX".to_owned())
+            })?;
+
+        let vault_file = VaultFile {
+            file_id,
+            folder_id: target_folder_id.to_owned(),
+            blob_id,
+            encrypted_dek_base64: wrapped_dek,
+            display_name,
+            mime_type: resolved_mime,
+            plain_size_bytes,
+            encrypted_size_bytes,
+            chunk_size_bytes: PLAINTEXT_CHUNK_SIZE_BYTES,
+            content_hash_hex: enc_result.blake3_hash_hex,
+            original_created_at_epoch_ms,
+            updated_at_epoch_ms: now,
+            is_deleted: false,
+            local_uri: Some(local_path.to_string_lossy().into_owned()),
+            local_presence_state: LocalPresenceState::LocalAndBackedUp,
+            local_last_checked_at_epoch_ms: Some(now),
+            has_thumbnail: false,
+            thumb_encrypted_size_bytes: None,
+        };
+
+        let engine = self.journal_engine();
+        engine.record_local_file_mutation(vault_file.clone())?;
+        engine.flush_pending_journal(master_key).await?;
+
+        Ok(vault_file)
+    }
+
+    /// Downloads, decrypts, and verifies (`Poly1305` + exact size + `BLAKE3-256`) a vault file.
+    ///
+    /// Leaves zero staging files on success or failure and never creates `destination` unless
+    /// cryptographic authentication and BLAKE3 integrity verification both succeed.
+    pub async fn download_file(
+        &self,
+        master_key: &MasterKey,
+        file_id: &str,
+        destination: &Path,
+        staging_dir: &Path,
+    ) -> Result<DownloadOutcome, CoreError> {
+        let record = self
+            .local_store
+            .get_file_record_by_id(file_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(file_id.to_owned()))?;
+        if record.file.is_deleted {
+            return Err(CoreError::ObjectNotFound(file_id.to_owned()));
+        }
+
+        let file = record.file;
+        let file_dek = unwrap_file_dek(
+            master_key,
+            &file.file_id,
+            &file.blob_id,
+            &file.encrypted_dek_base64,
+        )?;
+        let expected_plain_size = u64::try_from(file.plain_size_bytes).map_err(|_| {
+            CoreError::IntegrityCheckFailed("negative plain_size_bytes in metadata".to_owned())
+        })?;
+
+        fs::create_dir_all(staging_dir).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to create staging directory '{}': {err}",
+                staging_dir.display()
+            ))
+        })?;
+
+        let enc_tmp_path = staging_dir.join(format!("download-enc-{}.tmp", Uuid::new_v4()));
+        let plain_tmp_path = staging_dir.join(format!("download-plain-{}.tmp", Uuid::new_v4()));
+        let _enc_guard = TempFileGuard::new(enc_tmp_path.clone());
+        let plain_guard = TempFileGuard::new(plain_tmp_path.clone());
+
+        let object_key = blob_object_key(&file.blob_id)?;
+        let mut stream = self.storage.get_object_stream(&object_key).await?;
+        {
+            let mut enc_file = tokio::fs::File::create(&enc_tmp_path)
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create encrypted staging file '{}': {err}",
+                        enc_tmp_path.display()
+                    ))
+                })?;
+            while let Some(chunk_result) = stream.next().await {
+                let chunk = chunk_result?;
+                tokio::io::AsyncWriteExt::write_all(&mut enc_file, &chunk)
+                    .await
+                    .map_err(|err| {
+                        CoreError::Io(format!("failed to write encrypted staging file: {err}"))
+                    })?;
+            }
+            tokio::io::AsyncWriteExt::flush(&mut enc_file)
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!("failed to flush encrypted staging file: {err}"))
+                })?;
+        }
+
+        let enc_path_dec = enc_tmp_path.clone();
+        let plain_path_dec = plain_tmp_path.clone();
+        let blob_id_dec = file.blob_id.clone();
+
+        let (plain_size_bytes, computed_hash_hex) = tokio::task::spawn_blocking(move || {
+            let mut enc_file = File::open(&enc_path_dec).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to open encrypted staging file '{}': {err}",
+                    enc_path_dec.display()
+                ))
+            })?;
+            let plain_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&plain_path_dec)
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create plaintext staging file '{}': {err}",
+                        plain_path_dec.display()
+                    ))
+                })?;
+            let mut hashing_writer = HashingWriter::new(plain_file);
+            let written =
+                decrypt_blob_stream(&blob_id_dec, &file_dek, &mut enc_file, &mut hashing_writer)?;
+            let hash_hex = hashing_writer.finish()?;
+            Ok::<_, CoreError>((written, hash_hex))
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("decryption task failed: {err}")))??;
+
+        if plain_size_bytes != expected_plain_size {
+            return Err(CoreError::IntegrityCheckFailed(format!(
+                "size mismatch for '{}': expected {expected_plain_size} bytes, got {plain_size_bytes} bytes",
+                file.file_id
+            )));
+        }
+        if !computed_hash_hex.eq_ignore_ascii_case(&file.content_hash_hex) {
+            return Err(CoreError::IntegrityCheckFailed(format!(
+                "BLAKE3-256 mismatch for '{}': expected {}, got {computed_hash_hex}",
+                file.file_id, file.content_hash_hex
+            )));
+        }
+
+        if let Some(parent) = destination.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create destination directory '{}': {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+
+        if fs::rename(&plain_tmp_path, destination).is_err() {
+            // Cross-filesystem fallback: copy to sibling temp file, sync, then rename.
+            let dest_parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let dest_tmp = dest_parent.join(format!(".ciphersilo-dl-{}.tmp", Uuid::new_v4()));
+            let dest_tmp_guard = TempFileGuard::new(dest_tmp.clone());
+            fs::copy(&plain_tmp_path, &dest_tmp).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to copy verified file to '{}': {err}",
+                    dest_tmp.display()
+                ))
+            })?;
+            if let Ok(f) = File::open(&dest_tmp) {
+                let _ = f.sync_all();
+            }
+            fs::rename(&dest_tmp, destination).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to move verified file into '{}': {err}",
+                    destination.display()
+                ))
+            })?;
+            dest_tmp_guard.disarm();
+        } else {
+            plain_guard.disarm();
+        }
+
+        Ok(DownloadOutcome {
+            file_id: file.file_id,
+            display_name: file.display_name,
+            destination: destination.to_path_buf(),
+            plain_size_bytes,
+            blake3_hash_hex: computed_hash_hex,
+        })
+    }
+
+    /// Moves an active vault file into `target_folder_id` and flushes the journal.
+    pub async fn move_file(
+        &self,
+        master_key: &MasterKey,
+        file_id: &str,
+        target_folder_id: &str,
+    ) -> Result<VaultFile, CoreError> {
+        let record = self
+            .local_store
+            .get_file_record_by_id(file_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(file_id.to_owned()))?;
+        if record.file.is_deleted {
+            return Err(CoreError::ObjectNotFound(file_id.to_owned()));
+        }
+
+        let mut file = record.file;
+        file.folder_id = target_folder_id.to_owned();
+        file.updated_at_epoch_ms = (self.clock)();
+
+        let engine = self.journal_engine();
+        engine.record_local_file_mutation(file.clone())?;
+        engine.flush_pending_journal(master_key).await?;
+        Ok(file)
+    }
+
+    /// Tombstones `file_id`, flushes the journal, and garbage-collects the blob and thumbnail
+    /// objects if no active file record still references `blob_id`.
+    pub async fn delete_file(
+        &self,
+        master_key: &MasterKey,
+        file_id: &str,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .local_store
+            .get_file_record_by_id(file_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(file_id.to_owned()))?;
+        if record.file.is_deleted {
+            return Err(CoreError::ObjectNotFound(file_id.to_owned()));
+        }
+
+        let mut file = record.file;
+        let blob_id = file.blob_id.clone();
+        file.is_deleted = true;
+        file.updated_at_epoch_ms = (self.clock)();
+
+        let engine = self.journal_engine();
+        engine.record_local_file_mutation(file)?;
+        engine.flush_pending_journal(master_key).await?;
+
+        if self.local_store.count_active_references_to_blob(&blob_id)? == 0 {
+            let blob_key = blob_object_key(&blob_id)?;
+            match self.storage.delete_object(&blob_key).await {
+                Ok(()) | Err(CoreError::ObjectNotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+            let thumb_key = thumb_object_key(&blob_id)?;
+            match self.storage.delete_object(&thumb_key).await {
+                Ok(()) | Err(CoreError::ObjectNotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs read-only BLAKE3-256 reconciliation against `scan_roots`.
+    pub fn reconcile(
+        &self,
+        scan_roots: &[PathBuf],
+    ) -> Result<LocalReconciliationSummary, CoreError> {
+        LocalReconciliationEngine::new(self.local_store.clone())
+            .with_clock(self.clock.clone())
+            .reconcile(scan_roots)
+    }
+
+    /// Pulls and returns all connected device profiles.
+    pub async fn list_devices(
+        &self,
+        master_key: &MasterKey,
+    ) -> Result<Vec<DeviceProfile>, CoreError> {
+        self.journal_engine().pull_device_profiles(master_key).await
+    }
+
+    /// Returns aggregated storage usage metrics for `timeframe`.
+    pub fn usage_summary(&self, timeframe: UsageTimeframe) -> Result<UsageSummary, CoreError> {
+        self.local_store
+            .get_usage_summary(timeframe, (self.clock)())
+    }
+
+    async fn fetch_vault_json(&self) -> Result<String, CoreError> {
+        let bytes = match self.storage.get_object(VAULT_METADATA_KEY).await {
+            Ok(data) => data,
+            Err(CoreError::ObjectNotFound(_)) => return Err(CoreError::VaultNotFound),
+            Err(err) => return Err(err),
+        };
+        String::from_utf8(bytes).map_err(|_| CoreError::MalformedHeader)
+    }
+
+    fn build_local_device_profile(
+        &self,
+        friendly_name: &str,
+        now_epoch_ms: i64,
+    ) -> Result<DeviceProfile, CoreError> {
+        let existing = self.local_store.get_device_profile(&self.local_device_id)?;
+        let first_connected_at_epoch_ms = existing
+            .as_ref()
+            .map(|p| p.first_connected_at_epoch_ms)
+            .filter(|&ts| ts > 0)
+            .unwrap_or(now_epoch_ms);
+        let usage = self
+            .local_store
+            .get_usage_summary(UsageTimeframe::AllTime, now_epoch_ms)?;
+
+        Ok(DeviceProfile {
+            device_id: self.local_device_id.clone(),
+            friendly_name: friendly_name.to_owned(),
+            app_version: self.app_version.clone(),
+            last_sync_epoch_ms: now_epoch_ms,
+            total_class_a_ops: usage.class_a_ops,
+            total_class_b_ops: usage.class_b_ops,
+            total_bytes_up: usage.bytes_uploaded,
+            total_bytes_down: usage.bytes_downloaded,
+            platform: current_desktop_platform().to_owned(),
+            first_connected_at_epoch_ms,
+        })
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Hasher,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Hasher::new(),
+        }
+    }
+
+    fn finish(mut self) -> Result<String, CoreError> {
+        self.inner
+            .flush()
+            .map_err(|err| CoreError::Io(format!("failed to flush decrypted file: {err}")))?;
+        Ok(self.hasher.finalize().to_hex().to_string())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("svg") => "image/svg+xml",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("flac") => "audio/flac",
+        Some("ogg") => "audio/ogg",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log") => "text/plain",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("zip") => "application/zip",
+        Some("tar") => "application/x-tar",
+        Some("gz") => "application/gzip",
+        _ => "application/octet-stream",
+    }
+}
