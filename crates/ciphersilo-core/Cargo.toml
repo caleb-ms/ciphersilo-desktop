@@ -15,15 +15,19 @@ blake3.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
+directories.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+keyring.workspace = true
 md-5.workspace = true
+notify.workspace = true
 quick-xml.workspace = true
 rand_core.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -35,4 +39,5 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }

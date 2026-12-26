@@ -106,4 +106,19 @@ pub enum CoreError {
 
     #[error("XML parse error: {0}")]
     XmlParse(String),
+
+    #[error("database error: {0}")]
+    Database(String),
+
+    #[error("journal replay failed: {0}")]
+    JournalReplayFailed(String),
+
+    #[error("cannot remove the current device profile")]
+    CannotRemoveCurrentDevice,
+
+    #[error("keyring error: {0}")]
+    Keyring(String),
+
+    #[error("filesystem watcher error: {0}")]
+    Watcher(String),
 }

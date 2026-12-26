@@ -66,6 +66,27 @@ pub enum OperationClass {
     Free,
 }
 
+impl OperationClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassA => "ClassA",
+            Self::ClassB => "ClassB",
+            Self::Free => "Free",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "ClassA" => Ok(Self::ClassA),
+            "ClassB" => Ok(Self::ClassB),
+            "Free" => Ok(Self::Free),
+            other => Err(CoreError::Database(format!(
+                "unknown OperationClass: {other}"
+            ))),
+        }
+    }
+}
+
 /// Specific S3 operation type recorded in the usage ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StorageOpType {
@@ -80,6 +101,43 @@ pub enum StorageOpType {
     AbortMultipart,
     DeleteObject,
     DeleteObjectsBatch,
+}
+
+impl StorageOpType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HeadObject => "HeadObject",
+            Self::GetObject => "GetObject",
+            Self::GetRange => "GetRange",
+            Self::ListObjectsV2 => "ListObjectsV2",
+            Self::PutObject => "PutObject",
+            Self::InitMultipart => "InitMultipart",
+            Self::UploadPart => "UploadPart",
+            Self::CompleteMultipart => "CompleteMultipart",
+            Self::AbortMultipart => "AbortMultipart",
+            Self::DeleteObject => "DeleteObject",
+            Self::DeleteObjectsBatch => "DeleteObjectsBatch",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "HeadObject" => Ok(Self::HeadObject),
+            "GetObject" => Ok(Self::GetObject),
+            "GetRange" => Ok(Self::GetRange),
+            "ListObjectsV2" => Ok(Self::ListObjectsV2),
+            "PutObject" => Ok(Self::PutObject),
+            "InitMultipart" => Ok(Self::InitMultipart),
+            "UploadPart" => Ok(Self::UploadPart),
+            "CompleteMultipart" => Ok(Self::CompleteMultipart),
+            "AbortMultipart" => Ok(Self::AbortMultipart),
+            "DeleteObject" => Ok(Self::DeleteObject),
+            "DeleteObjectsBatch" => Ok(Self::DeleteObjectsBatch),
+            other => Err(CoreError::Database(format!(
+                "unknown StorageOpType: {other}"
+            ))),
+        }
+    }
 }
 
 /// Usage ledger event emitted for each storage operation.
@@ -291,6 +349,411 @@ pub enum LocalPresenceState {
     CloudOnly,
     PendingUpload,
     Conflict,
+}
+
+impl LocalPresenceState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalAndBackedUp => "LocalAndBackedUp",
+            Self::CloudOnly => "CloudOnly",
+            Self::PendingUpload => "PendingUpload",
+            Self::Conflict => "Conflict",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "LocalAndBackedUp" => Ok(Self::LocalAndBackedUp),
+            "CloudOnly" => Ok(Self::CloudOnly),
+            "PendingUpload" => Ok(Self::PendingUpload),
+            "Conflict" => Ok(Self::Conflict),
+            other => Err(CoreError::Database(format!(
+                "unknown LocalPresenceState: {other}"
+            ))),
+        }
+    }
+}
+
+/// Returns the current desktop operating system platform identifier written into
+/// `devices/<deviceId>.enc`.
+pub const fn current_desktop_platform() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "Linux"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        "Desktop"
+    }
+}
+
+/// Logical encrypted vault folder stored in local SQLite and synced via journals/snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFolder {
+    pub folder_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub is_main_root: bool,
+    pub created_at_epoch_ms: i64,
+    pub updated_at_epoch_ms: i64,
+    pub is_deleted: bool,
+    pub modified_by_device_id: String,
+}
+
+impl VaultFolder {
+    pub fn to_journal_op(&self) -> UpsertFolderDto {
+        UpsertFolderDto {
+            entity_id: self.folder_id.clone(),
+            parent_id: self.parent_id.clone(),
+            name: self.name.clone(),
+            is_main_root: self.is_main_root,
+            created_at_epoch_ms: self.created_at_epoch_ms,
+            updated_at_epoch_ms: self.updated_at_epoch_ms,
+            is_deleted: self.is_deleted,
+            modified_by_device_id: self.modified_by_device_id.clone(),
+            has_thumbnail: false,
+            thumb_encrypted_size_bytes: None,
+        }
+    }
+}
+
+impl UpsertFolderDto {
+    pub fn to_domain(self) -> VaultFolder {
+        VaultFolder {
+            folder_id: self.entity_id,
+            parent_id: self.parent_id,
+            name: self.name,
+            is_main_root: self.is_main_root,
+            created_at_epoch_ms: self.created_at_epoch_ms,
+            updated_at_epoch_ms: self.updated_at_epoch_ms,
+            is_deleted: self.is_deleted,
+            modified_by_device_id: self.modified_by_device_id,
+        }
+    }
+}
+
+/// Logical encrypted vault file metadata plus device-local presence state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFile {
+    pub file_id: String,
+    pub folder_id: String,
+    pub blob_id: String,
+    pub encrypted_dek_base64: String,
+    pub display_name: String,
+    pub mime_type: String,
+    pub plain_size_bytes: i64,
+    pub encrypted_size_bytes: i64,
+    pub chunk_size_bytes: u32,
+    pub content_hash_hex: String,
+    pub original_created_at_epoch_ms: i64,
+    pub updated_at_epoch_ms: i64,
+    pub is_deleted: bool,
+    pub local_uri: Option<String>,
+    pub local_presence_state: LocalPresenceState,
+    pub local_last_checked_at_epoch_ms: Option<i64>,
+    pub has_thumbnail: bool,
+    pub thumb_encrypted_size_bytes: Option<i64>,
+}
+
+/// Vault file paired with the `modified_by_device_id` required for deterministic LWW merging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredFileRecord {
+    pub file: VaultFile,
+    pub modified_by_device_id: String,
+}
+
+impl StoredFileRecord {
+    pub fn to_journal_op(&self) -> UpsertFileDto {
+        UpsertFileDto {
+            entity_id: self.file.file_id.clone(),
+            folder_id: self.file.folder_id.clone(),
+            blob_id: self.file.blob_id.clone(),
+            encrypted_dek_base64: self.file.encrypted_dek_base64.clone(),
+            display_name: self.file.display_name.clone(),
+            mime_type: self.file.mime_type.clone(),
+            plain_size_bytes: self.file.plain_size_bytes,
+            encrypted_size_bytes: self.file.encrypted_size_bytes,
+            chunk_size_bytes: self.file.chunk_size_bytes,
+            content_hash_hex: self.file.content_hash_hex.clone(),
+            original_created_at_epoch_ms: self.file.original_created_at_epoch_ms,
+            updated_at_epoch_ms: self.file.updated_at_epoch_ms,
+            is_deleted: self.file.is_deleted,
+            modified_by_device_id: self.modified_by_device_id.clone(),
+            has_thumbnail: self.file.has_thumbnail,
+            thumb_encrypted_size_bytes: self.file.thumb_encrypted_size_bytes,
+        }
+    }
+}
+
+impl UpsertFileDto {
+    pub fn to_stored_record(self) -> StoredFileRecord {
+        StoredFileRecord {
+            file: VaultFile {
+                file_id: self.entity_id,
+                folder_id: self.folder_id,
+                blob_id: self.blob_id,
+                encrypted_dek_base64: self.encrypted_dek_base64,
+                display_name: self.display_name,
+                mime_type: self.mime_type,
+                plain_size_bytes: self.plain_size_bytes,
+                encrypted_size_bytes: self.encrypted_size_bytes,
+                chunk_size_bytes: self.chunk_size_bytes,
+                content_hash_hex: self.content_hash_hex,
+                original_created_at_epoch_ms: self.original_created_at_epoch_ms,
+                updated_at_epoch_ms: self.updated_at_epoch_ms,
+                is_deleted: self.is_deleted,
+                local_uri: None,
+                local_presence_state: LocalPresenceState::CloudOnly,
+                local_last_checked_at_epoch_ms: None,
+                has_thumbnail: self.has_thumbnail,
+                thumb_encrypted_size_bytes: self.thumb_encrypted_size_bytes,
+            },
+            modified_by_device_id: self.modified_by_device_id,
+        }
+    }
+}
+
+/// Connected device profile stored locally and remotely at `devices/<deviceId>.enc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub device_id: String,
+    pub friendly_name: String,
+    pub app_version: String,
+    pub last_sync_epoch_ms: i64,
+    pub total_class_a_ops: i64,
+    pub total_class_b_ops: i64,
+    pub total_bytes_up: i64,
+    pub total_bytes_down: i64,
+    pub platform: String,
+    pub first_connected_at_epoch_ms: i64,
+}
+
+impl DeviceProfile {
+    pub fn to_dto(&self) -> DeviceProfileDto {
+        DeviceProfileDto {
+            device_id: self.device_id.clone(),
+            friendly_name: self.friendly_name.clone(),
+            app_version: self.app_version.clone(),
+            last_sync_epoch_ms: self.last_sync_epoch_ms,
+            total_class_a_ops: self.total_class_a_ops,
+            total_class_b_ops: self.total_class_b_ops,
+            total_bytes_up: self.total_bytes_up,
+            total_bytes_down: self.total_bytes_down,
+            platform: self.platform.clone(),
+            first_connected_at_epoch_ms: self.first_connected_at_epoch_ms,
+        }
+    }
+}
+
+impl DeviceProfileDto {
+    pub fn to_domain(self) -> DeviceProfile {
+        DeviceProfile {
+            device_id: self.device_id,
+            friendly_name: self.friendly_name,
+            app_version: self.app_version,
+            last_sync_epoch_ms: self.last_sync_epoch_ms,
+            total_class_a_ops: self.total_class_a_ops,
+            total_class_b_ops: self.total_class_b_ops,
+            total_bytes_up: self.total_bytes_up,
+            total_bytes_down: self.total_bytes_down,
+            platform: self.platform,
+            first_connected_at_epoch_ms: self.first_connected_at_epoch_ms,
+        }
+    }
+}
+
+/// Source kind for a configured backup rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupSourceType {
+    FsPath,
+    MediaStoreBucket,
+    SafTree,
+}
+
+impl BackupSourceType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FsPath => "FsPath",
+            Self::MediaStoreBucket => "MediaStoreBucket",
+            Self::SafTree => "SafTree",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "FsPath" => Ok(Self::FsPath),
+            "MediaStoreBucket" => Ok(Self::MediaStoreBucket),
+            "SafTree" => Ok(Self::SafTree),
+            other => Err(CoreError::Database(format!(
+                "unknown BackupSourceType: {other}"
+            ))),
+        }
+    }
+}
+
+/// Local folder / bucket backup rule stored in SQLite (`backup_rules`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRule {
+    pub rule_id: String,
+    pub source_type: BackupSourceType,
+    pub source_identifier: String,
+    pub source_label: String,
+    pub target_folder_id: String,
+    pub enabled: bool,
+    pub include_videos: bool,
+    pub created_at_epoch_ms: i64,
+    pub last_scan_cursor: Option<String>,
+}
+
+/// Transfer direction stored in `transfer_queue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+impl TransferDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "Upload",
+            Self::Download => "Download",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "Upload" => Ok(Self::Upload),
+            "Download" => Ok(Self::Download),
+            other => Err(CoreError::Database(format!(
+                "unknown TransferDirection: {other}"
+            ))),
+        }
+    }
+}
+
+/// Transfer lifecycle status stored in `transfer_queue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferStatus {
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl TransferStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "Queued" => Ok(Self::Queued),
+            "Running" => Ok(Self::Running),
+            "Paused" => Ok(Self::Paused),
+            "Completed" => Ok(Self::Completed),
+            "Failed" => Ok(Self::Failed),
+            other => Err(CoreError::Database(format!(
+                "unknown TransferStatus: {other}"
+            ))),
+        }
+    }
+}
+
+/// Queued/resumable upload or download task persisted in `transfer_queue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferTask {
+    pub task_id: String,
+    pub direction: TransferDirection,
+    pub file_id: Option<String>,
+    pub local_uri: String,
+    pub target_folder_id: String,
+    pub status: TransferStatus,
+    pub bytes_transferred: i64,
+    pub total_bytes: i64,
+    pub retry_count: i32,
+    pub s3_multipart_upload_id: Option<String>,
+    pub part_checkpoints_json: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at_epoch_ms: i64,
+    pub display_name: String,
+    pub mime_type: String,
+}
+
+/// Aggregation window for local storage usage metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UsageTimeframe {
+    Today,
+    Last7Days,
+    Last30Days,
+    AllTime,
+}
+
+impl UsageTimeframe {
+    pub fn start_epoch_ms(self, now_epoch_ms: i64) -> i64 {
+        const MS_PER_DAY: i64 = 86_400_000;
+        match self {
+            Self::Today => now_epoch_ms.div_euclid(MS_PER_DAY) * MS_PER_DAY,
+            Self::Last7Days => now_epoch_ms.saturating_sub(7 * MS_PER_DAY),
+            Self::Last30Days => now_epoch_ms.saturating_sub(30 * MS_PER_DAY),
+            Self::AllTime => 0,
+        }
+    }
+}
+
+/// Aggregated usage ledger and active-vault size summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub timeframe: UsageTimeframe,
+    pub total_vault_plain_bytes: i64,
+    pub total_vault_encrypted_bytes: i64,
+    pub total_files: i64,
+    pub class_a_ops: i64,
+    pub class_b_ops: i64,
+    pub free_ops: i64,
+    pub bytes_uploaded: i64,
+    pub bytes_downloaded: i64,
+}
+
+/// Outbox entry awaiting flush into the next batched per-device journal file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJournalOutboxOp {
+    pub op_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub payload_json: String,
+    pub created_at_epoch_ms: i64,
+}
+
+/// Per-device replay watermark persisted in `sync_watermarks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSyncWatermark {
+    pub device_id: String,
+    pub last_applied_seq: i64,
+    pub last_snapshot_id: Option<String>,
+    pub last_synced_at_epoch_ms: i64,
+}
+
+/// Summary returned by read-only local BLAKE3 reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LocalReconciliationSummary {
+    pub matched_count: usize,
+    pub downgraded_count: usize,
+    pub remaining_cloud_only_count: usize,
 }
 
 /// S3-compatible credentials zeroized on drop with redacted `Debug` output.
