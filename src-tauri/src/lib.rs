@@ -14,8 +14,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(|app| {
+            if let (Some(window), Some(icon)) =
+                (app.get_webview_window("main"), app.default_window_icon())
+            {
+                let _ = window.set_icon(icon.clone());
+            }
             tray::setup_tray(app)?;
             tray::spawn_background_sync_loop(app.handle().clone());
             Ok(())
@@ -72,6 +78,11 @@ pub fn run() {
             commands::update_settings,
             commands::rotate_passphrase,
             commands::rebuild_local_index,
+            commands::generate_missing_thumbnails,
+            commands::cancel_thumbnail_backfill,
+            commands::get_redacted_usage_report,
+            commands::save_redacted_usage_report,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CipherSilo desktop application");

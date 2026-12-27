@@ -2,7 +2,7 @@
 //! S3 storage provider, zeroized `MasterKey`, and active `FolderWatcher`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use ciphersilo_core::crypto::MasterKey;
@@ -160,7 +160,11 @@ pub struct AppState {
     quitting: AtomicBool,
     minimize_to_tray: AtomicBool,
     notifications_enabled: AtomicBool,
+    sync_interval_hours: AtomicU32,
     pub watcher_notify: Arc<Notify>,
+    pub schedule_notify: Arc<Notify>,
+    thumb_backfill_running: AtomicBool,
+    thumb_backfill_cancel: Arc<AtomicBool>,
     pause_menu_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
@@ -179,10 +183,12 @@ impl AppState {
         let mut session = SessionState::default();
         let mut minimize_to_tray = true;
         let mut notifications_enabled = true;
+        let mut sync_interval_hours = 6u32;
         if cfg_path.exists() {
             if let Ok(config) = DesktopConfig::load(&cfg_path) {
                 minimize_to_tray = config.minimize_to_tray;
                 notifications_enabled = config.notifications_enabled;
+                sync_interval_hours = config.sync_interval_hours;
                 if let Ok(store) = SqliteVaultStore::open(&paths.vault_db_path()) {
                     let store = Arc::new(store);
                     let cred_key = credentials_key(&config);
@@ -207,7 +213,11 @@ impl AppState {
             quitting: AtomicBool::new(false),
             minimize_to_tray: AtomicBool::new(minimize_to_tray),
             notifications_enabled: AtomicBool::new(notifications_enabled),
+            sync_interval_hours: AtomicU32::new(sync_interval_hours),
             watcher_notify: Arc::new(Notify::new()),
+            schedule_notify: Arc::new(Notify::new()),
+            thumb_backfill_running: AtomicBool::new(false),
+            thumb_backfill_cancel: Arc::new(AtomicBool::new(false)),
             pause_menu_item: std::sync::Mutex::new(None),
         })
     }
@@ -234,6 +244,41 @@ impl AppState {
 
     pub fn set_notifications_enabled(&self, value: bool) {
         self.notifications_enabled.store(value, Ordering::Relaxed);
+    }
+
+    pub fn sync_interval_hours(&self) -> u32 {
+        self.sync_interval_hours.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sync_interval_hours(&self, hours: u32) {
+        self.sync_interval_hours.store(hours, Ordering::Relaxed);
+        self.schedule_notify.notify_one();
+    }
+
+    pub fn thumb_backfill_cancel(&self) -> Arc<AtomicBool> {
+        self.thumb_backfill_cancel.clone()
+    }
+
+    pub fn try_begin_thumb_backfill(&self) -> bool {
+        if self
+            .thumb_backfill_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.thumb_backfill_cancel.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish_thumb_backfill(&self) {
+        self.thumb_backfill_cancel.store(false, Ordering::SeqCst);
+        self.thumb_backfill_running.store(false, Ordering::SeqCst);
+    }
+
+    pub fn cancel_thumb_backfill(&self) {
+        self.thumb_backfill_cancel.store(true, Ordering::SeqCst);
     }
 
     pub fn set_pause_menu_item(&self, item: MenuItem<tauri::Wry>) {

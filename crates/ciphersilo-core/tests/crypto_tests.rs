@@ -11,10 +11,10 @@ use ciphersilo_core::crypto::{
     build_blob_header, create_vault_envelope, decrypt_blob_chunk, decrypt_blob_stream,
     decrypt_manifest_record, decrypt_thumbnail, derive_thumbnail_key, encrypt_blob_stream,
     encrypt_manifest_record, encrypt_thumbnail, entropy_to_mnemonic, evaluate_passphrase_strength,
-    generate_blob_id, hkdf_sha256_derive, mnemonic_to_entropy, parse_vault_summary,
-    rotate_passphrase, unlock_with_passphrase, unlock_with_recovery_key, unwrap_file_dek,
-    validate_blob_header, validate_recovery_mnemonic, wrap_file_dek, FileDek, MasterKey,
-    PassphraseStrength, SensitiveBytes, ThumbKey,
+    generate_blob_id, generate_webp_thumbnail, hkdf_sha256_derive, is_thumbnail_candidate,
+    mnemonic_to_entropy, parse_vault_summary, rotate_passphrase, unlock_with_passphrase,
+    unlock_with_recovery_key, unwrap_file_dek, validate_blob_header, validate_recovery_mnemonic,
+    wrap_file_dek, FileDek, MasterKey, PassphraseStrength, SensitiveBytes, ThumbKey,
 };
 use ciphersilo_core::error::CoreError;
 use ciphersilo_core::models::ManifestRecordType;
@@ -644,4 +644,102 @@ fn passphrase_strength_classification() {
         evaluate_passphrase_strength("my very long passphrase words"),
         PassphraseStrength::Strong
     );
+}
+
+#[test]
+fn generate_webp_thumbnail_resizes_rgba_png_honors_exif_and_round_trips_cst1() {
+    use std::path::Path;
+
+    assert!(is_thumbnail_candidate(Path::new("photo.HEIC"), ""));
+    assert!(is_thumbnail_candidate(
+        Path::new("clip.unknown"),
+        "video/mp4"
+    ));
+    assert!(!is_thumbnail_candidate(
+        Path::new("report.pdf"),
+        "application/pdf"
+    ));
+
+    let temp = tempfile::TempDir::new().unwrap();
+
+    // 1. Synthetic 600x400 RGBA gradient PNG -> WebP <= 256px preserving aspect ratio
+    let png_path = temp.path().join("gradient.png");
+    let mut img_buf = image::RgbaImage::new(600, 400);
+    for (x, y, pixel) in img_buf.enumerate_pixels_mut() {
+        *pixel = image::Rgba([(x % 256) as u8, (y % 256) as u8, 129, 255]);
+    }
+    img_buf.save(&png_path).unwrap();
+
+    let webp_bytes = generate_webp_thumbnail(&png_path, "image/png").unwrap();
+    assert!(webp_bytes.len() >= 12);
+    assert_eq!(&webp_bytes[0..4], b"RIFF");
+    assert_eq!(&webp_bytes[8..12], b"WEBP");
+
+    let decoded = image::load_from_memory(&webp_bytes).unwrap();
+    assert_eq!(decoded.width(), 256);
+    assert!(decoded.height() == 170 || decoded.height() == 171);
+
+    // 2. Synthetic 400x200 JPEG with EXIF Orientation=6 (rotate 90 CW -> portrait 128x256)
+    let raw_jpg_path = temp.path().join("raw.jpg");
+    let mut rgb_buf = image::RgbImage::new(400, 200);
+    for (x, y, pixel) in rgb_buf.enumerate_pixels_mut() {
+        *pixel = image::Rgb([(x % 256) as u8, (y % 256) as u8, 80]);
+    }
+    rgb_buf.save(&raw_jpg_path).unwrap();
+    let raw_jpg = std::fs::read(&raw_jpg_path).unwrap();
+    assert_eq!(&raw_jpg[0..2], &[0xFF, 0xD8]);
+
+    // Minimal APP1 EXIF segment (TIFF little-endian, 1 IFD0 entry: Orientation tag 0x0112 = 6)
+    let mut exif_payload = Vec::new();
+    exif_payload.extend_from_slice(b"Exif\0\0");
+    exif_payload.extend_from_slice(b"II"); // little-endian
+    exif_payload.extend_from_slice(&42u16.to_le_bytes());
+    exif_payload.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
+    exif_payload.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+    exif_payload.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+    exif_payload.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    exif_payload.extend_from_slice(&1u32.to_le_bytes()); // count
+    exif_payload.extend_from_slice(&6u16.to_le_bytes()); // Rotate 90 CW
+    exif_payload.extend_from_slice(&0u16.to_le_bytes()); // padding
+    exif_payload.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+    let mut exif_jpg = Vec::with_capacity(raw_jpg.len() + exif_payload.len() + 4);
+    exif_jpg.extend_from_slice(&raw_jpg[0..2]); // SOI
+    exif_jpg.extend_from_slice(&[0xFF, 0xE1]); // APP1 marker
+    exif_jpg.extend_from_slice(&((exif_payload.len() + 2) as u16).to_be_bytes());
+    exif_jpg.extend_from_slice(&exif_payload);
+    exif_jpg.extend_from_slice(&raw_jpg[2..]);
+
+    let exif_jpg_path = temp.path().join("rotated.jpg");
+    std::fs::write(&exif_jpg_path, &exif_jpg).unwrap();
+
+    let rot_webp = generate_webp_thumbnail(&exif_jpg_path, "image/jpeg").unwrap();
+    let rot_dec = image::load_from_memory(&rot_webp).unwrap();
+    assert_eq!(rot_dec.width(), 128);
+    assert_eq!(rot_dec.height(), 256);
+
+    // 3. CST1 encryption round-trip and key/nonce independence from blob chunk 0
+    let file_dek = FileDek::generate();
+    let thumb_key = derive_thumbnail_key(&file_dek).unwrap();
+    assert_ne!(thumb_key.as_bytes(), file_dek.as_bytes());
+
+    let enc_thumb = encrypt_thumbnail(TEST_BLOB_ID, &file_dek, &webp_bytes).unwrap();
+    assert_eq!(&enc_thumb[0..4], b"CST1");
+    assert_eq!(enc_thumb[4], 0x01);
+    assert_eq!(enc_thumb[5], 0x01);
+    let thumb_nonce = &enc_thumb[6..30];
+
+    let mut enc_blob = Vec::new();
+    encrypt_blob_stream(
+        TEST_BLOB_ID,
+        &file_dek,
+        &mut Cursor::new(&webp_bytes),
+        &mut enc_blob,
+    )
+    .unwrap();
+    let blob_nonce_prefix = &enc_blob[10..26];
+    assert_ne!(&thumb_nonce[..16], blob_nonce_prefix);
+
+    let dec_thumb = decrypt_thumbnail(TEST_BLOB_ID, &file_dek, &enc_thumb).unwrap();
+    assert_eq!(dec_thumb.as_slice(), webp_bytes.as_slice());
 }

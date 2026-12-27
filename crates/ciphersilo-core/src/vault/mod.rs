@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -23,7 +24,8 @@ use crate::constants::{
 };
 use crate::crypto::{
     create_vault_envelope, decrypt_blob_stream, decrypt_thumbnail as crypto_decrypt_thumbnail,
-    encrypt_blob_stream, generate_blob_id, parse_vault_summary,
+    encrypt_blob_stream, encrypt_thumbnail as crypto_encrypt_thumbnail, generate_blob_id,
+    generate_webp_thumbnail, is_thumbnail_candidate, parse_vault_summary,
     rotate_passphrase as crypto_rotate_passphrase,
     unlock_with_passphrase as crypto_unlock_with_passphrase,
     unlock_with_recovery_key as crypto_unlock_with_recovery_key, unwrap_file_dek, wrap_file_dek,
@@ -61,6 +63,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_sync_interval_hours() -> u32 {
+    6
+}
+
 /// Non-secret desktop configuration persisted at `<config_dir>/config.json`.
 ///
 /// S3 credentials and cached master keys are NEVER stored in this struct or file.
@@ -82,6 +88,8 @@ pub struct DesktopConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default = "default_sync_interval_hours")]
+    pub sync_interval_hours: u32,
 }
 
 impl DesktopConfig {
@@ -251,6 +259,17 @@ pub struct RuleBackupSummary {
     pub deduplicated_count: usize,
     pub uploaded_count: usize,
     pub failed_count: usize,
+}
+
+/// Progress snapshot emitted during encrypted cloud thumbnail backfill.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailBackfillProgress {
+    pub total: usize,
+    pub processed: usize,
+    pub generated: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: bool,
 }
 
 /// Safely removes all contents of `cache_dir` without failing if the directory does not exist.
@@ -571,6 +590,31 @@ impl VaultService {
         Ok(summary)
     }
 
+    /// Verifies `current_passphrase` unlocks the same `MasterKey` as `master_key` before
+    /// rotating `vault.json` to `new_passphrase`.
+    pub async fn rotate_passphrase_verified(
+        &self,
+        current_passphrase: &str,
+        master_key: &MasterKey,
+        new_passphrase: &str,
+    ) -> Result<VaultEnvelopeSummary, CoreError> {
+        let existing_json = self.fetch_vault_json().await?;
+        let unlocked_mk = crypto_unlock_with_passphrase(&existing_json, current_passphrase)?;
+        if unlocked_mk.as_bytes() != master_key.as_bytes() {
+            return Err(CoreError::WrongPassphraseOrKey);
+        }
+        let updated_json = crypto_rotate_passphrase(&existing_json, master_key, new_passphrase)?;
+        let summary = parse_vault_summary(&updated_json)?;
+        self.storage
+            .put_object(
+                VAULT_METADATA_KEY,
+                JSON_CONTENT_TYPE,
+                Bytes::from(updated_json.into_bytes()),
+            )
+            .await?;
+        Ok(summary)
+    }
+
     /// Runs a full pull -> flush -> optional snapshot compaction cycle and refreshes device profiles.
     pub async fn sync_now(&self, master_key: &MasterKey) -> Result<SyncCycleResult, CoreError> {
         let engine = self.journal_engine();
@@ -862,6 +906,38 @@ impl VaultService {
             )
             .await?;
 
+        let mut has_thumbnail = false;
+        let mut thumb_encrypted_size_bytes = None;
+        if is_thumbnail_candidate(local_path, &resolved_mime) {
+            let thumb_path = local_path.to_path_buf();
+            let thumb_mime = resolved_mime.clone();
+            let thumb_gen = tokio::task::spawn_blocking(move || {
+                generate_webp_thumbnail(&thumb_path, &thumb_mime)
+            })
+            .await;
+            if let Ok(Ok(webp_bytes)) = thumb_gen {
+                if let (Ok(encrypted), Ok(thumb_key)) = (
+                    crypto_encrypt_thumbnail(&blob_id, &file_dek, &webp_bytes),
+                    thumb_object_key(&blob_id),
+                ) {
+                    let encrypted_len = i64::try_from(encrypted.len()).ok();
+                    if self
+                        .storage
+                        .put_object(
+                            &thumb_key,
+                            "application/octet-stream",
+                            Bytes::from(encrypted),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        has_thumbnail = true;
+                        thumb_encrypted_size_bytes = encrypted_len;
+                    }
+                }
+            }
+        }
+
         let wrapped_dek = wrap_file_dek(master_key, &file_id, &blob_id, &file_dek)?;
         let plain_size_bytes = i64::try_from(enc_result.plain_size_bytes).map_err(|_| {
             CoreError::IntegrityCheckFailed("file size exceeds i64::MAX".to_owned())
@@ -888,8 +964,8 @@ impl VaultService {
             local_uri: Some(local_path.to_string_lossy().into_owned()),
             local_presence_state: LocalPresenceState::LocalAndBackedUp,
             local_last_checked_at_epoch_ms: Some(now),
-            has_thumbnail: false,
-            thumb_encrypted_size_bytes: None,
+            has_thumbnail,
+            thumb_encrypted_size_bytes,
         };
 
         let engine = self.journal_engine();
@@ -1197,6 +1273,127 @@ impl VaultService {
         }
 
         Ok(Some(plaintext.to_vec()))
+    }
+
+    /// Generates and uploads missing encrypted WebP cloud thumbnails for locally present
+    /// active photo and video files.
+    pub async fn generate_missing_thumbnails<F>(
+        &self,
+        master_key: &MasterKey,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<ThumbnailBackfillProgress, CoreError>
+    where
+        F: FnMut(&ThumbnailBackfillProgress) + Send,
+    {
+        let candidates: Vec<VaultFile> = self
+            .local_store
+            .get_all_active_files()?
+            .into_iter()
+            .filter(|file| {
+                if file.has_thumbnail
+                    || file.local_presence_state != LocalPresenceState::LocalAndBackedUp
+                {
+                    return false;
+                }
+                let Some(local_uri) = file.local_uri.as_deref() else {
+                    return false;
+                };
+                let path = Path::new(local_uri);
+                path.is_file() && is_thumbnail_candidate(path, &file.mime_type)
+            })
+            .collect();
+
+        let mut progress = ThumbnailBackfillProgress {
+            total: candidates.len(),
+            ..Default::default()
+        };
+        on_progress(&progress);
+
+        let engine = self.journal_engine();
+        for mut file in candidates {
+            if cancel.load(Ordering::Relaxed) {
+                progress.cancelled = true;
+                on_progress(&progress);
+                break;
+            }
+
+            let Some(local_uri) = file.local_uri.clone() else {
+                progress.skipped += 1;
+                progress.processed += 1;
+                on_progress(&progress);
+                continue;
+            };
+            let local_path = PathBuf::from(&local_uri);
+            if !local_path.is_file() {
+                progress.skipped += 1;
+                progress.processed += 1;
+                on_progress(&progress);
+                continue;
+            }
+
+            let file_dek = match unwrap_file_dek(
+                master_key,
+                &file.file_id,
+                &file.blob_id,
+                &file.encrypted_dek_base64,
+            ) {
+                Ok(dek) => dek,
+                Err(_) => {
+                    progress.failed += 1;
+                    progress.processed += 1;
+                    on_progress(&progress);
+                    continue;
+                }
+            };
+
+            let thumb_mime = file.mime_type.clone();
+            let thumb_gen = tokio::task::spawn_blocking(move || {
+                generate_webp_thumbnail(&local_path, &thumb_mime)
+            })
+            .await;
+
+            let mut succeeded = false;
+            if let Ok(Ok(webp_bytes)) = thumb_gen {
+                if let (Ok(encrypted), Ok(thumb_key)) = (
+                    crypto_encrypt_thumbnail(&file.blob_id, &file_dek, &webp_bytes),
+                    thumb_object_key(&file.blob_id),
+                ) {
+                    let encrypted_len = i64::try_from(encrypted.len()).ok();
+                    if self
+                        .storage
+                        .put_object(
+                            &thumb_key,
+                            "application/octet-stream",
+                            Bytes::from(encrypted),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        file.has_thumbnail = true;
+                        file.thumb_encrypted_size_bytes = encrypted_len;
+                        file.updated_at_epoch_ms = (self.clock)();
+                        if engine.record_local_file_mutation(file).is_ok() {
+                            succeeded = true;
+                        }
+                    }
+                }
+            }
+
+            if succeeded {
+                progress.generated += 1;
+            } else {
+                progress.failed += 1;
+            }
+            progress.processed += 1;
+            on_progress(&progress);
+        }
+
+        if progress.generated > 0 {
+            engine.flush_pending_journal(master_key).await?;
+        }
+
+        Ok(progress)
     }
 
     /// Walks enabled `FsPath` backup rules, skips videos when `include_videos` is false,

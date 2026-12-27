@@ -19,7 +19,6 @@ use crate::state::{staging_dir, AppState};
 
 pub const TRAY_ID: &str = "main-tray";
 
-const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(300);
 const WATCHER_DEBOUNCE_DELAY: Duration = Duration::from_millis(2500);
 
 /// Shows, unminimizes, and focuses the main desktop window if it exists.
@@ -137,24 +136,36 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Spawns the periodic (5 min) and watcher-triggered (2.5 s debounced) background sync loop.
+/// Spawns the scheduled (configurable 0/1/6/24h) and watcher-triggered (2.5 s debounced)
+/// background sync loop.
 pub fn spawn_background_sync_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(BACKGROUND_SYNC_INTERVAL);
-        // Skip the immediate first tick so startup does not duplicate unlock sync.
-        interval.tick().await;
-
         loop {
-            let watcher_notify = {
+            let (hours, schedule_notify, watcher_notify) = {
                 let state = app.state::<AppState>();
-                state.watcher_notify.clone()
+                (
+                    state.sync_interval_hours(),
+                    state.schedule_notify.clone(),
+                    state.watcher_notify.clone(),
+                )
             };
 
-            let triggered_by_watcher = tokio::select! {
-                _ = interval.tick() => false,
-                _ = watcher_notify.notified() => {
-                    tokio::time::sleep(WATCHER_DEBOUNCE_DELAY).await;
-                    true
+            let triggered_by_watcher = if hours == 0 {
+                tokio::select! {
+                    _ = schedule_notify.notified() => continue,
+                    _ = watcher_notify.notified() => {
+                        tokio::time::sleep(WATCHER_DEBOUNCE_DELAY).await;
+                        true
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(u64::from(hours) * 3600)) => false,
+                    _ = schedule_notify.notified() => continue,
+                    _ = watcher_notify.notified() => {
+                        tokio::time::sleep(WATCHER_DEBOUNCE_DELAY).await;
+                        true
+                    }
                 }
             };
 
