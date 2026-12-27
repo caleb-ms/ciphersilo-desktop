@@ -1,13 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   KeyRound,
   Loader2,
   ShieldCheck,
-  AlertTriangle,
 } from "lucide-react";
-import { errorMessage } from "../lib/helpers";
+import {
+  AWS_S3_REGIONS,
+  buildAwsIamPolicyJson,
+  buildAwsS3Endpoint,
+  buildCloudflareR2Endpoint,
+  deriveBackblazeRegion,
+  errorMessage,
+} from "../lib/helpers";
 import {
   ipc,
   type AddressingStyle,
@@ -16,8 +25,10 @@ import {
   type ProbeResultDto,
   type ProviderPreset,
 } from "../lib/ipc";
+import { PasswordInput } from "./PasswordInput";
 
 interface OnboardingViewProps {
+  platform?: string;
   onVaultInitialized: () => Promise<void>;
   onExistingVaultDetected: () => Promise<void>;
   onBackToLocked?: () => void;
@@ -41,34 +52,41 @@ const PRESETS: {
     id: "BackblazeB2",
     name: "Backblaze B2",
     subtitle: "S3-compatible API",
-    defaultRegion: "us-west-004",
+    defaultRegion: "",
     defaultAddressing: "VirtualHosted",
   },
   {
     id: "AwsS3",
     name: "AWS S3",
     subtitle: "Standard S3",
-    defaultRegion: "us-east-1",
+    defaultRegion: "",
     defaultAddressing: "VirtualHosted",
   },
   {
     id: "CustomS3",
     name: "Custom / MinIO",
     subtitle: "Self-hosted S3",
-    defaultRegion: "us-east-1",
+    defaultRegion: "",
     defaultAddressing: "PathStyle",
   },
 ];
 
 export function OnboardingView({
+  platform,
   onVaultInitialized,
   onExistingVaultDetected,
   onBackToLocked,
 }: OnboardingViewProps) {
+  const defaultFriendlyName = platform?.trim()
+    ? `${platform.trim()} Desktop`
+    : "Desktop";
+
   const [step, setStep] = useState<"connect" | "create" | "recovery">(
     "connect",
   );
   const [preset, setPreset] = useState<ProviderPreset>("CloudflareR2");
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [policyCopied, setPolicyCopied] = useState(false);
   const [accountId, setAccountId] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [region, setRegion] = useState("auto");
@@ -78,7 +96,8 @@ export function OnboardingView({
   const [accessKeyId, setAccessKeyId] = useState("");
   const [secretAccessKey, setSecretAccessKey] = useState("");
   const [sessionToken, setSessionToken] = useState("");
-  const [friendlyName, setFriendlyName] = useState("Linux Desktop");
+  const [friendlyName, setFriendlyName] = useState(defaultFriendlyName);
+  const [friendlyNameEdited, setFriendlyNameEdited] = useState(false);
 
   const [probe, setProbe] = useState<ProbeResultDto | null>(null);
   const [passphrase, setPassphrase] = useState("");
@@ -92,6 +111,29 @@ export function OnboardingView({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!friendlyNameEdited) {
+      setFriendlyName(defaultFriendlyName);
+    }
+  }, [defaultFriendlyName, friendlyNameEdited]);
+
+  const derivedB2Region = useMemo(
+    () => (preset === "BackblazeB2" ? deriveBackblazeRegion(endpointUrl) : null),
+    [preset, endpointUrl],
+  );
+  const r2EndpointPreview = useMemo(
+    () => (preset === "CloudflareR2" ? buildCloudflareR2Endpoint(accountId) : ""),
+    [preset, accountId],
+  );
+  const awsEndpointPreview = useMemo(
+    () => (preset === "AwsS3" ? buildAwsS3Endpoint(region) : ""),
+    [preset, region],
+  );
+  const awsPolicyJson = useMemo(
+    () => buildAwsIamPolicyJson(bucketName),
+    [bucketName],
+  );
 
   useEffect(() => {
     if (!passphrase) {
@@ -126,19 +168,41 @@ export function OnboardingView({
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (preset === "BackblazeB2" && !derivedB2Region) {
+      setError(
+        "Enter a valid Backblaze B2 endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com) to auto-detect the region.",
+      );
+      return;
+    }
+    if (preset === "AwsS3" && !region.trim()) {
+      setError("Select the AWS region that matches your bucket.");
+      return;
+    }
+    const effectiveRegion =
+      preset === "CloudflareR2"
+        ? "auto"
+        : preset === "BackblazeB2"
+          ? derivedB2Region ?? ""
+          : region.trim();
+    const effectiveEndpoint =
+      preset === "CloudflareR2"
+        ? r2EndpointPreview
+        : preset === "AwsS3"
+          ? awsEndpointPreview
+          : endpointUrl.trim();
     setBusy(true);
     try {
       const result = await ipc.probeAndConnect({
         preset,
-        endpointUrl: endpointUrl.trim(),
+        endpointUrl: effectiveEndpoint,
         accountId: preset === "CloudflareR2" ? accountId.trim() || null : null,
-        region: region.trim(),
+        region: effectiveRegion,
         bucketName: bucketName.trim(),
         addressingStyle,
         accessKeyId: accessKeyId.trim(),
         secretAccessKey: secretAccessKey.trim(),
         sessionToken: sessionToken.trim() || null,
-        friendlyName: friendlyName.trim() || "Linux Desktop",
+        friendlyName: friendlyName.trim() || defaultFriendlyName,
       });
       setProbe(result);
       // Clear raw credentials from React state immediately after handing off to OS keyring.
@@ -177,6 +241,16 @@ export function OnboardingView({
       setError(errorMessage(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleCopyAwsPolicy = async () => {
+    try {
+      await navigator.clipboard.writeText(awsPolicyJson);
+      setPolicyCopied(true);
+      window.setTimeout(() => setPolicyCopied(false), 2000);
+    } catch {
+      setError("Unable to access clipboard. Copy the IAM policy JSON manually.");
     }
   };
 
@@ -241,6 +315,108 @@ export function OnboardingView({
               ))}
             </div>
 
+            <div className="guide-box">
+              <button
+                type="button"
+                className="guide-toggle"
+                onClick={() => setGuideOpen((prev) => !prev)}
+                aria-expanded={guideOpen}
+              >
+                <span>{guideOpen ? "Hide setup guide" : "Show setup guide"}</span>
+                {guideOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </button>
+              {guideOpen && (
+                <div className="guide-body">
+                  {preset === "BackblazeB2" && (
+                    <ol className="guide-steps">
+                      <li>
+                        Create a <strong>private B2 bucket</strong> (keep default
+                        server-side settings; CipherSilo encrypts client-side).
+                      </li>
+                      <li>
+                        Create an <strong>Application Key</strong> scoped to that
+                        bucket with <strong>Read and Write</strong> access.
+                      </li>
+                      <li>
+                        Copy <span className="mono">keyID</span> (Access Key ID)
+                        and <span className="mono">applicationKey</span> (Secret
+                        Access Key) once — <span className="mono">keyName</span>{" "}
+                        is not needed.
+                      </li>
+                    </ol>
+                  )}
+                  {preset === "CloudflareR2" && (
+                    <ol className="guide-steps">
+                      <li>
+                        Create a <strong>private R2 bucket</strong>.
+                      </li>
+                      <li>
+                        Copy your 32-character <strong>Account ID</strong> from
+                        the R2 overview sidebar.
+                      </li>
+                      <li>
+                        Create a bucket-scoped R2 API token (
+                        <strong>Object Read &amp; Write</strong>) and copy the{" "}
+                        <strong>Access Key ID</strong> and{" "}
+                        <strong>Secret Access Key</strong> (not the REST API
+                        token value).
+                      </li>
+                    </ol>
+                  )}
+                  {preset === "AwsS3" && (
+                    <ol className="guide-steps">
+                      <li>
+                        Create a <strong>private S3 bucket</strong> (keep Block
+                        All Public Access enabled).
+                      </li>
+                      <li>
+                        Attach a minimal bucket-scoped IAM policy:
+                        <div className="guide-code-wrap">
+                          <div className="guide-code-header">
+                            <span>Minimal IAM policy</span>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void handleCopyAwsPolicy()}
+                            >
+                              {policyCopied ? (
+                                <Check size={12} />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                              {policyCopied ? "Copied" : "Copy"}
+                            </button>
+                          </div>
+                          <pre className="guide-code mono">{awsPolicyJson}</pre>
+                        </div>
+                      </li>
+                      <li>
+                        Create an IAM user access key and choose the
+                        bucket&apos;s matching AWS region.
+                      </li>
+                    </ol>
+                  )}
+                  {preset === "CustomS3" && (
+                    <ol className="guide-steps">
+                      <li>
+                        Enter your S3-compatible endpoint URL (e.g.,{" "}
+                        <span className="mono">http://127.0.0.1:9000</span> or
+                        your NAS URL).
+                      </li>
+                      <li>
+                        Enter the region (or leave blank for default{" "}
+                        <span className="mono">us-east-1</span>).
+                      </li>
+                      <li>
+                        Choose <strong>Path-style</strong> (recommended for
+                        MinIO) or <strong>Virtual-hosted</strong> addressing.
+                      </li>
+                    </ol>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="form-grid">
               {preset === "CloudflareR2" && (
                 <div className="field">
@@ -253,6 +429,9 @@ export function OnboardingView({
                     placeholder="32-char account ID"
                     required
                   />
+                  <span className="field-hint mono">
+                    {r2EndpointPreview || "https://<account-id>.r2.cloudflarestorage.com"}
+                  </span>
                 </div>
               )}
 
@@ -286,7 +465,55 @@ export function OnboardingView({
                 />
               </div>
 
-              {preset !== "CloudflareR2" && (
+              {preset === "CloudflareR2" && (
+                <div className="field">
+                  <label htmlFor="r2-region">Region</label>
+                  <input
+                    id="r2-region"
+                    className="input mono input-readonly"
+                    value="auto"
+                    readOnly
+                  />
+                </div>
+              )}
+
+              {preset === "BackblazeB2" && (
+                <div className="field">
+                  <label htmlFor="b2-region">Region (auto-detected)</label>
+                  <input
+                    id="b2-region"
+                    className="input mono input-readonly"
+                    value={derivedB2Region ?? ""}
+                    placeholder="Auto-detected from endpoint"
+                    readOnly
+                  />
+                </div>
+              )}
+
+              {preset === "AwsS3" && (
+                <div className="field">
+                  <label htmlFor="s3-region">Region</label>
+                  <select
+                    id="s3-region"
+                    className="select"
+                    value={region}
+                    onChange={(e) => setRegion(e.target.value)}
+                    required
+                  >
+                    <option value="">Select a region...</option>
+                    {AWS_S3_REGIONS.map((item) => (
+                      <option key={item.code} value={item.code}>
+                        {item.code} — {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="field-hint mono">
+                    {awsEndpointPreview || "https://s3.<region>.amazonaws.com"}
+                  </span>
+                </div>
+              )}
+
+              {preset === "CustomS3" && (
                 <div className="field">
                   <label htmlFor="s3-region">Region</label>
                   <input
@@ -294,8 +521,7 @@ export function OnboardingView({
                     className="input mono"
                     value={region}
                     onChange={(e) => setRegion(e.target.value)}
-                    placeholder="us-east-1"
-                    required={preset === "AwsS3"}
+                    placeholder="Auto / us-east-1"
                   />
                 </div>
               )}
@@ -318,7 +544,11 @@ export function OnboardingView({
               )}
 
               <div className="field">
-                <label htmlFor="s3-access-key">Access Key ID</label>
+                <label htmlFor="s3-access-key">
+                  {preset === "BackblazeB2"
+                    ? "Access Key ID (keyID)"
+                    : "Access Key ID"}
+                </label>
                 <input
                   id="s3-access-key"
                   className="input mono"
@@ -330,11 +560,15 @@ export function OnboardingView({
               </div>
 
               <div className="field">
-                <label htmlFor="s3-secret-key">Secret Access Key</label>
-                <input
+                <label htmlFor="s3-secret-key">
+                  {preset === "BackblazeB2"
+                    ? "Secret Access Key (applicationKey)"
+                    : "Secret Access Key"}
+                </label>
+                <PasswordInput
                   id="s3-secret-key"
-                  type="password"
                   className="input mono"
+                  toggleLabel="secret access key"
                   value={secretAccessKey}
                   onChange={(e) => setSecretAccessKey(e.target.value)}
                   autoComplete="off"
@@ -346,10 +580,10 @@ export function OnboardingView({
                 <label htmlFor="s3-session-token">
                   Session Token (optional)
                 </label>
-                <input
+                <PasswordInput
                   id="s3-session-token"
-                  type="password"
                   className="input mono"
+                  toggleLabel="session token"
                   value={sessionToken}
                   onChange={(e) => setSessionToken(e.target.value)}
                   autoComplete="off"
@@ -362,8 +596,11 @@ export function OnboardingView({
                   id="device-name"
                   className="input"
                   value={friendlyName}
-                  onChange={(e) => setFriendlyName(e.target.value)}
-                  placeholder="Linux Workstation"
+                  onChange={(e) => {
+                    setFriendlyNameEdited(true);
+                    setFriendlyName(e.target.value);
+                  }}
+                  placeholder={defaultFriendlyName}
                 />
               </div>
             </div>
@@ -426,9 +663,8 @@ export function OnboardingView({
             <div className="section-stack" style={{ gap: "0.9rem" }}>
               <div className="field">
                 <label htmlFor="new-pass">Vault Passphrase</label>
-                <input
+                <PasswordInput
                   id="new-pass"
-                  type="password"
                   className="input"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
@@ -458,9 +694,8 @@ export function OnboardingView({
 
               <div className="field">
                 <label htmlFor="confirm-pass">Confirm Passphrase</label>
-                <input
+                <PasswordInput
                   id="confirm-pass"
-                  type="password"
                   className="input"
                   value={confirmPassphrase}
                   onChange={(e) => setConfirmPassphrase(e.target.value)}

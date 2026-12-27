@@ -593,6 +593,242 @@ textarea:focus-visible {
   min-height: 86px;
 }
 
+.password-field {
+  position: relative;
+  width: 100%;
+}
+
+.password-input {
+  padding-right: 2.45rem;
+}
+
+.password-toggle-btn {
+  position: absolute;
+  right: 0.38rem;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.password-toggle-btn:hover {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+}
+
+.field-hint {
+  font-size: 0.74rem;
+  color: var(--on-surface-variant);
+  overflow-wrap: anywhere;
+}
+
+.input-readonly {
+  background: var(--surface-container-low);
+  color: var(--on-surface-variant);
+  cursor: default;
+}
+
+/* Collapsible onboarding setup guide */
+.guide-box {
+  margin-bottom: 1.1rem;
+  border: 1px solid var(--outline-variant);
+  border-radius: 12px;
+  background: var(--surface-container-low);
+  overflow: hidden;
+}
+
+.guide-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.65rem 0.9rem;
+  border: none;
+  background: transparent;
+  color: var(--on-surface);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.guide-toggle:hover {
+  background: var(--surface-container-high);
+}
+
+.guide-body {
+  padding: 0 0.95rem 0.9rem;
+  border-top: 1px solid var(--outline-variant);
+}
+
+.guide-steps {
+  margin: 0.75rem 0 0;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--on-surface-variant);
+}
+
+.guide-steps strong {
+  color: var(--on-surface);
+}
+
+.guide-code-wrap {
+  margin-top: 0.5rem;
+  border: 1px solid var(--outline-variant);
+  border-radius: 10px;
+  background: var(--surface-container-lowest);
+  overflow: hidden;
+}
+
+.guide-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4rem 0.65rem;
+  border-bottom: 1px solid var(--outline-variant);
+  background: var(--surface-container);
+  font-size: 0.72rem;
+  color: var(--on-surface-variant);
+}
+
+.guide-code {
+  margin: 0;
+  padding: 0.65rem 0.75rem;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-x: auto;
+  color: var(--on-surface);
+}
+
+/* Segmented schedule options & About link rows */
+.schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin-top: 0.75rem;
+}
+
+.schedule-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.12rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-container-low);
+  color: var(--on-surface);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: all 140ms ease;
+}
+
+.schedule-option span {
+  font-size: 0.69rem;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+
+.schedule-option:hover {
+  border-color: var(--outline);
+}
+
+.schedule-option.active {
+  background: var(--primary-container);
+  border-color: var(--primary);
+  color: var(--on-primary-container);
+}
+
+.schedule-option.active span {
+  color: var(--on-primary-container);
+  opacity: 0.88;
+}
+
+.link-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 0.9rem;
+  border-top: 1px solid var(--outline-variant);
+}
+
+.link-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.68rem 0.45rem;
+  border: none;
+  border-bottom: 1px solid var(--outline-variant);
+  background: transparent;
+  color: var(--on-surface);
+  cursor: pointer;
+  text-align: left;
+  border-radius: 0;
+  transition: background-color 140ms ease;
+}
+
+.link-row:last-child {
+  border-bottom: none;
+}
+
+.link-row:hover {
+  background: var(--surface-container-low);
+}
+
+.credits-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+}
+
+.credit-item {
+  padding: 0.5rem 0.7rem;
+  border-radius: 9px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-container-low);
+}
+
+.credit-item strong {
+  display: block;
+  font-size: 0.8rem;
+}
+
+.credit-item span {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--on-surface-variant);
+}
+
+@media (max-width: 760px) {
+  .schedule-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .credits-list {
+    grid-template-columns: 1fr;
+  }
+}
+
 .checkbox-row {
   display: flex;
   align-items: center;

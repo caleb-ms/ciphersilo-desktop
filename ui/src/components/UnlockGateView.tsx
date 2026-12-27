@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AlertTriangle, KeyRound, Loader2, Shield } from "lucide-react";
 import { errorMessage } from "../lib/helpers";
 import { ipc, type BootstrapState } from "../lib/ipc";
+import { PasswordInput } from "./PasswordInput";
 
 interface UnlockGateViewProps {
   bootstrap: BootstrapState;
@@ -107,9 +108,8 @@ export function UnlockGateView({
           {tab === "passphrase" ? (
             <div className="field" style={{ marginBottom: "0.95rem" }}>
               <label htmlFor="unlock-passphrase">Vault Passphrase</label>
-              <input
+              <PasswordInput
                 id="unlock-passphrase"
-                type="password"
                 className="input"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}

@@ -8,6 +8,7 @@ pub mod kdf;
 pub mod keys;
 pub mod manifest;
 pub mod mnemonic;
+pub mod thumb_gen;
 pub mod thumbnail;
 
 pub use blob::{
@@ -28,5 +29,8 @@ pub use manifest::{decrypt_manifest_record, encrypt_manifest_record};
 pub use mnemonic::{
     entropy_to_mnemonic, generate_recovery_mnemonic, mnemonic_to_entropy,
     validate_recovery_mnemonic,
+};
+pub use thumb_gen::{
+    generate_webp_thumbnail, is_thumbnail_candidate, THUMBNAIL_MAX_EDGE_PX, THUMBNAIL_WEBP_QUALITY,
 };
 pub use thumbnail::{decrypt_thumbnail, encrypt_thumbnail};

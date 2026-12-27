@@ -13,7 +13,7 @@ use ciphersilo_core::models::{
     TransferTask, UsageSummary, VaultFile, VaultFolder,
 };
 use ciphersilo_core::sync::SyncCycleResult;
-use ciphersilo_core::vault::{DesktopConfig, RuleBackupSummary};
+use ciphersilo_core::vault::{DesktopConfig, RuleBackupSummary, ThumbnailBackfillProgress};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -45,6 +45,8 @@ pub struct BootstrapState {
     pub theme_mode: String,
     pub minimize_to_tray: bool,
     pub notifications_enabled: bool,
+    pub sync_interval_hours: u32,
+    pub last_sync_epoch_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -437,6 +439,8 @@ pub struct SettingsDto {
     pub theme_mode: String,
     pub minimize_to_tray: bool,
     pub notifications_enabled: bool,
+    pub sync_interval_hours: u32,
+    pub last_sync_epoch_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -475,6 +479,71 @@ impl From<RuleBackupSummary> for RuleBackupResultDto {
             failed_count: s.failed_count,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbnailBackfillProgressDto {
+    pub total: usize,
+    pub processed: usize,
+    pub generated: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+}
+
+impl From<ThumbnailBackfillProgress> for ThumbnailBackfillProgressDto {
+    fn from(p: ThumbnailBackfillProgress) -> Self {
+        Self {
+            total: p.total,
+            processed: p.processed,
+            generated: p.generated,
+            skipped: p.skipped,
+            failed: p.failed,
+            cancelled: p.cancelled,
+        }
+    }
+}
+
+/// Formats a strictly redacted, privacy-safe usage diagnostics report containing only aggregate
+/// counters and app metadata — NEVER keys, passphrases, filenames, bucket names, or URLs.
+pub fn format_redacted_usage_report(
+    app_info: &AppInfo,
+    usage: &UsageSummary,
+    generated_at_iso: &str,
+) -> String {
+    format!(
+        "CipherSilo Redacted Usage Report\n\
+         ================================\n\
+         Generated At: {generated_at_iso}\n\
+         App Version: {}\n\
+         Platform: {}\n\
+         Cipher Suite: {}\n\
+         Format Version: {}\n\
+         \n\
+         Aggregate Metrics (All Time)\n\
+         ----------------------------\n\
+         Total Files: {}\n\
+         Total Plain Bytes: {}\n\
+         Total Encrypted Bytes: {}\n\
+         Class A Operations: {}\n\
+         Class B Operations: {}\n\
+         Free Operations: {}\n\
+         Bytes Uploaded: {}\n\
+         Bytes Downloaded: {}\n",
+        app_info.version,
+        app_info.platform,
+        app_info.cipher_suite,
+        app_info.format_version,
+        usage.total_files,
+        usage.total_vault_plain_bytes,
+        usage.total_vault_encrypted_bytes,
+        usage.class_a_ops,
+        usage.class_b_ops,
+        usage.free_ops,
+        usage.bytes_uploaded,
+        usage.bytes_downloaded,
+    )
 }
 
 /// Computes a collision-free download path inside `dir`, stripping any directory traversal
@@ -679,5 +748,50 @@ mod tests {
         let sanitized = sanitize_error(&err);
         assert!(sanitized.contains("SignatureDoesNotMatch"));
         assert!(!sanitized.contains("raw server header"));
+    }
+
+    #[test]
+    fn redacted_usage_report_includes_metrics_and_excludes_sensitive_data() {
+        let info = AppInfo {
+            version: "0.1.0",
+            cipher_suite: "xchacha20poly1305",
+            format_version: 1,
+            platform: "linux",
+        };
+        let usage = UsageSummary {
+            timeframe: ciphersilo_core::models::UsageTimeframe::AllTime,
+            total_vault_plain_bytes: 123_456,
+            total_vault_encrypted_bytes: 123_999,
+            total_files: 42,
+            class_a_ops: 17,
+            class_b_ops: 89,
+            free_ops: 5,
+            bytes_uploaded: 200_000,
+            bytes_downloaded: 50_000,
+        };
+
+        let report = format_redacted_usage_report(&info, &usage, "2026-12-27T09:00:00Z");
+        assert!(report.contains("0.1.0"));
+        assert!(report.contains("linux"));
+        assert!(report.contains("xchacha20poly1305"));
+        assert!(report.contains("2026-12-27T09:00:00Z"));
+        assert!(report.contains("Total Files: 42"));
+        assert!(report.contains("Total Plain Bytes: 123456"));
+        assert!(report.contains("Total Encrypted Bytes: 123999"));
+        assert!(report.contains("Class A Operations: 17"));
+        assert!(report.contains("Class B Operations: 89"));
+        assert!(report.contains("Free Operations: 5"));
+        assert!(report.contains("Bytes Uploaded: 200000"));
+        assert!(report.contains("Bytes Downloaded: 50000"));
+
+        let lower = report.to_ascii_lowercase();
+        assert!(!lower.contains("http://"));
+        assert!(!lower.contains("https://"));
+        assert!(!lower.contains("passphrase"));
+        assert!(!lower.contains("bucket"));
+        assert!(!lower.contains("secret"));
+        assert!(!lower.contains("access_key"));
+        assert!(!lower.contains("master_key"));
+        assert!(!lower.contains("filename"));
     }
 }

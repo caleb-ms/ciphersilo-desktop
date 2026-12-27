@@ -10,7 +10,8 @@ import {
   ShieldCheck,
   Sun,
 } from "lucide-react";
-import type { ThemeMode } from "../lib/ipc";
+import { formatProviderName } from "../lib/helpers";
+import type { ProviderPreset, ThemeMode } from "../lib/ipc";
 
 export type NavTab = "dashboard" | "vault" | "rules" | "settings";
 
@@ -18,6 +19,7 @@ interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   bucketName: string;
+  preset?: ProviderPreset | null;
   syncing: boolean;
   onSyncNow: () => void;
   onLock: () => void;
@@ -37,6 +39,7 @@ export function Sidebar({
   activeTab,
   onSelectTab,
   bucketName,
+  preset,
   syncing,
   onSyncNow,
   onLock,
@@ -47,6 +50,9 @@ export function Sidebar({
     themeMode === "dark" ? Moon : themeMode === "light" ? Sun : Monitor;
   const themeLabel =
     themeMode === "dark" ? "Dark" : themeMode === "light" ? "Light" : "System";
+  const bucketLabel = preset
+    ? `${formatProviderName(preset)} • ${bucketName}`
+    : bucketName;
 
   return (
     <aside className="sidebar">
@@ -60,9 +66,9 @@ export function Sidebar({
         </div>
       </div>
 
-      <div className="bucket-pill" title={bucketName}>
+      <div className="bucket-pill" title={bucketLabel}>
         <FolderLock size={14} style={{ flexShrink: 0, color: "var(--primary)" }} />
-        <span className="mono">{bucketName}</span>
+        <span className="mono">{bucketLabel}</span>
       </div>
 
       <nav className="nav-list" aria-label="Main navigation">

@@ -771,6 +771,7 @@ async fn run(cli: Cli) -> Result<(), CoreError> {
                 theme_mode,
                 minimize_to_tray: true,
                 notifications_enabled: true,
+                sync_interval_hours: 6,
             };
             desktop_config.save(&paths.config_path())?;
 

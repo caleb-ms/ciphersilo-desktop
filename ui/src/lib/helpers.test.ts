@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  AWS_S3_REGIONS,
+  buildAwsIamPolicyJson,
+  buildAwsS3Endpoint,
+  buildCloudflareR2Endpoint,
   buildFolderTree,
   classifyMedia,
   defaultLocalFolderPlaceholder,
+  deriveBackblazeRegion,
   formatBytes,
   formatCompactRelativeActivity,
+  formatNextScheduledSync,
   formatPresenceState,
+  formatProviderName,
   formatShortDeviceId,
   getFolderPath,
   sortConnectedDevices,
@@ -211,5 +218,141 @@ describe("defaultLocalFolderPlaceholder", () => {
     expect(defaultLocalFolderPlaceholder("Linux")).toBe("~/Pictures");
     expect(defaultLocalFolderPlaceholder("macOS")).toBe("~/Pictures");
     expect(defaultLocalFolderPlaceholder(undefined)).toBe("~/Pictures");
+  });
+});
+
+describe("deriveBackblazeRegion", () => {
+  it("parses valid Backblaze B2 HTTPS endpoints case-insensitively", () => {
+    expect(deriveBackblazeRegion("https://s3.us-west-004.backblazeb2.com")).toBe(
+      "us-west-004",
+    );
+    expect(
+      deriveBackblazeRegion(
+        "  HTTPS://S3.EU-CENTRAL-003.BACKBLAZEB2.COM:443/some/path  ",
+      ),
+    ).toBe("eu-central-003");
+    expect(deriveBackblazeRegion("https://s3.us-east-005.backblazeb2.com/")).toBe(
+      "us-east-005",
+    );
+  });
+
+  it("rejects invalid, non-HTTPS, or multi-label endpoints", () => {
+    expect(deriveBackblazeRegion("")).toBeNull();
+    expect(deriveBackblazeRegion("   ")).toBeNull();
+    expect(deriveBackblazeRegion("http://s3.us-west-004.backblazeb2.com")).toBeNull();
+    expect(deriveBackblazeRegion("https://s3..backblazeb2.com")).toBeNull();
+    expect(
+      deriveBackblazeRegion("https://s3.us.west.backblazeb2.com"),
+    ).toBeNull();
+    expect(deriveBackblazeRegion("https://s3.us-east-1.amazonaws.com")).toBeNull();
+    expect(deriveBackblazeRegion("not a url")).toBeNull();
+  });
+});
+
+describe("endpoint builders and AWS_S3_REGIONS", () => {
+  it("builds Cloudflare R2 endpoints when account ID is non-empty", () => {
+    expect(buildCloudflareR2Endpoint("  abc123  ")).toBe(
+      "https://abc123.r2.cloudflarestorage.com",
+    );
+    expect(buildCloudflareR2Endpoint("   ")).toBe("");
+  });
+
+  it("builds AWS S3 endpoints when region is non-empty", () => {
+    expect(buildAwsS3Endpoint("  eu-central-1 ")).toBe(
+      "https://s3.eu-central-1.amazonaws.com",
+    );
+    expect(buildAwsS3Endpoint("")).toBe("");
+  });
+
+  it("includes expected common AWS S3 regions", () => {
+    const codes = AWS_S3_REGIONS.map((r) => r.code);
+    expect(codes).toEqual([
+      "us-east-1",
+      "us-east-2",
+      "us-west-1",
+      "us-west-2",
+      "eu-west-1",
+      "eu-west-2",
+      "eu-west-3",
+      "eu-central-1",
+      "eu-north-1",
+      "ap-south-1",
+      "ap-southeast-1",
+      "ap-southeast-2",
+      "ap-northeast-1",
+      "ap-northeast-2",
+      "ca-central-1",
+      "sa-east-1",
+    ]);
+  });
+});
+
+describe("buildAwsIamPolicyJson", () => {
+  it("generates a valid minimal bucket-scoped policy", () => {
+    const parsed = JSON.parse(buildAwsIamPolicyJson(" my-vault-bucket "));
+    expect(parsed.Version).toBe("2012-10-17");
+    expect(parsed.Statement).toEqual([
+      {
+        Effect: "Allow",
+        Action: ["s3:ListBucket"],
+        Resource: "arn:aws:s3:::my-vault-bucket",
+      },
+      {
+        Effect: "Allow",
+        Action: [
+          "s3:GetObject",
+          "s3:PutObject",
+          "s3:DeleteObject",
+          "s3:ListMultipartUploadParts",
+          "s3:AbortMultipartUpload",
+        ],
+        Resource: "arn:aws:s3:::my-vault-bucket/*",
+      },
+    ]);
+  });
+
+  it("falls back to placeholder bucket name when blank", () => {
+    const parsed = JSON.parse(buildAwsIamPolicyJson("   "));
+    expect(parsed.Statement[0].Resource).toBe("arn:aws:s3:::your-bucket-name");
+    expect(parsed.Statement[1].Resource).toBe("arn:aws:s3:::your-bucket-name/*");
+  });
+});
+
+describe("formatProviderName", () => {
+  it("maps known presets and falls back cleanly", () => {
+    expect(formatProviderName("CloudflareR2")).toBe("Cloudflare R2");
+    expect(formatProviderName("BackblazeB2")).toBe("Backblaze B2");
+    expect(formatProviderName("AwsS3")).toBe("AWS S3");
+    expect(formatProviderName("CustomS3")).toBe("Custom S3");
+    expect(formatProviderName(null)).toBe("S3 Storage");
+    expect(formatProviderName(undefined)).toBe("S3 Storage");
+  });
+});
+
+describe("formatNextScheduledSync", () => {
+  const now = 1_800_000_000_000;
+
+  it("handles manual, pending, due, sub-minute, minutes, and hours", () => {
+    expect(formatNextScheduledSync(now, 0, now)).toBe("Manual only");
+    expect(formatNextScheduledSync(null, 6, now)).toBe("Pending first sync");
+    expect(formatNextScheduledSync(0, 6, now)).toBe("Pending first sync");
+    expect(formatNextScheduledSync(now - 7 * 3_600_000, 6, now)).toBe(
+      "Due shortly",
+    );
+    expect(formatNextScheduledSync(now - 6 * 3_600_000, 6, now)).toBe(
+      "Due shortly",
+    );
+    expect(
+      formatNextScheduledSync(now - 6 * 3_600_000 + 30_000, 6, now),
+    ).toBe("~<1m");
+    expect(
+      formatNextScheduledSync(now - 6 * 3_600_000 + 15 * 60_000, 6, now),
+    ).toBe("~15m");
+    expect(
+      formatNextScheduledSync(now - 2 * 3_600_000, 6, now),
+    ).toBe("~4h");
+    expect(
+      formatNextScheduledSync(now - 4.5 * 3_600_000, 6, now),
+    ).toBe("~1h 30m");
   });
 });

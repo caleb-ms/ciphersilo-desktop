@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -321,6 +322,7 @@ fn desktop_config_save_load_round_trip() {
         theme_mode: "dark".to_owned(),
         minimize_to_tray: false,
         notifications_enabled: false,
+        sync_interval_hours: 1,
     };
     cfg.save(&cfg_path).unwrap();
     let loaded = DesktopConfig::load(&cfg_path).unwrap();
@@ -353,6 +355,7 @@ fn desktop_config_defaults_tray_and_notifications_for_older_json() {
     let loaded = DesktopConfig::load(&cfg_path).unwrap();
     assert!(loaded.minimize_to_tray);
     assert!(loaded.notifications_enabled);
+    assert_eq!(loaded.sync_interval_hours, 6);
     assert_eq!(loaded.bucket_name, "ciphersilo-legacy");
 }
 
@@ -1152,4 +1155,227 @@ async fn search_vault_finds_nested_matches_and_handles_blank_query() {
     assert_eq!(files[0].file_id, uploaded.file_id);
     assert_eq!(files[0].local_presence_state, LocalPresenceState::CloudOnly);
     assert_eq!(files[0].local_uri, None);
+}
+
+fn write_test_png(path: &std::path::Path, width: u32, height: u32) {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]);
+    }
+    img.save(path).unwrap();
+}
+
+#[tokio::test]
+async fn upload_photo_uploads_encrypted_thumbnail_before_journal_and_isolates_corrupt_files() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-thumb",
+    );
+
+    let init = service
+        .init_new_vault("thumb-passphrase-123!", "Linux Thumb", false)
+        .await
+        .unwrap();
+
+    let before_calls = storage.snapshot_multipart_stats().2.len();
+
+    let photo_path = temp.path().join("sunset.png");
+    write_test_png(&photo_path, 400, 300);
+
+    let uploaded = service
+        .upload_file(
+            &init.master_key,
+            &photo_path,
+            MAIN_ROOT_FOLDER_ID,
+            Some("image/png"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    assert!(uploaded.has_thumbnail);
+    assert!(uploaded.thumb_encrypted_size_bytes.is_some());
+
+    let thumb_key = thumb_object_key(&uploaded.blob_id).unwrap();
+    assert!(storage.contains(&thumb_key));
+
+    let calls = storage.snapshot_multipart_stats().2;
+    let new_calls = &calls[before_calls..];
+    let thumb_idx = new_calls
+        .iter()
+        .position(|(k, _)| k == &thumb_key)
+        .expect("thumbnail PUT must be recorded");
+    let journal_idx = new_calls
+        .iter()
+        .position(|(k, _)| k.starts_with(ciphersilo_core::constants::JOURNALS_PREFIX))
+        .expect("journal PUT must be recorded");
+    assert!(
+        thumb_idx < journal_idx,
+        "thumbnail must be uploaded BEFORE journal flush"
+    );
+
+    let decrypted_webp = service
+        .decrypt_thumbnail(&init.master_key, &uploaded.file_id)
+        .await
+        .unwrap()
+        .expect("thumbnail should decrypt");
+    assert_eq!(&decrypted_webp[0..4], b"RIFF");
+    assert_eq!(&decrypted_webp[8..12], b"WEBP");
+
+    // Corrupt PNG isolates thumbnail failure and still uploads blob cleanly.
+    let corrupt_path = temp.path().join("corrupt.png");
+    std::fs::write(&corrupt_path, b"not-a-real-png-at-all").unwrap();
+    let corrupt_uploaded = service
+        .upload_file(
+            &init.master_key,
+            &corrupt_path,
+            MAIN_ROOT_FOLDER_ID,
+            Some("image/png"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+    assert!(!corrupt_uploaded.has_thumbnail);
+    assert_eq!(corrupt_uploaded.thumb_encrypted_size_bytes, None);
+    let corrupt_thumb_key = thumb_object_key(&corrupt_uploaded.blob_id).unwrap();
+    assert!(!storage.contains(&corrupt_thumb_key));
+}
+
+#[tokio::test]
+async fn generate_missing_thumbnails_backfills_and_respects_cancel() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-backfill",
+    );
+
+    let init = service
+        .init_new_vault("backfill-passphrase-123!", "Linux Backfill", false)
+        .await
+        .unwrap();
+
+    let photo_path = temp.path().join("legacy-photo.png");
+    write_test_png(&photo_path, 320, 240);
+    let mut uploaded = service
+        .upload_file(
+            &init.master_key,
+            &photo_path,
+            MAIN_ROOT_FOLDER_ID,
+            Some("image/png"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    // Simulate a legacy photo row uploaded before desktop thumbnail generation existed.
+    let old_thumb_key = thumb_object_key(&uploaded.blob_id).unwrap();
+    storage.state.lock().unwrap().objects.remove(&old_thumb_key);
+    uploaded.has_thumbnail = false;
+    uploaded.thumb_encrypted_size_bytes = None;
+    local_store
+        .upsert_file_record(&StoredFileRecord {
+            file: uploaded.clone(),
+            modified_by_device_id: "linux-dev-backfill".to_owned(),
+        })
+        .unwrap();
+
+    // Cancel immediately -> 0 generated, cancelled == true
+    let cancel_now = Arc::new(AtomicBool::new(true));
+    let cancelled_progress = service
+        .generate_missing_thumbnails(&init.master_key, cancel_now, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(cancelled_progress.total, 1);
+    assert_eq!(cancelled_progress.generated, 0);
+    assert!(cancelled_progress.cancelled);
+    assert!(!storage.contains(&old_thumb_key));
+
+    // Run without cancel -> backfills SQLite + storage + journal
+    let mut events = Vec::new();
+    let progress = service
+        .generate_missing_thumbnails(&init.master_key, Arc::new(AtomicBool::new(false)), |p| {
+            events.push(p.clone());
+        })
+        .await
+        .unwrap();
+    assert_eq!(progress.total, 1);
+    assert_eq!(progress.processed, 1);
+    assert_eq!(progress.generated, 1);
+    assert_eq!(progress.failed, 0);
+    assert!(!progress.cancelled);
+    assert!(events.len() >= 2);
+    assert!(storage.contains(&old_thumb_key));
+
+    let refreshed = local_store
+        .get_file_record_by_id(&uploaded.file_id)
+        .unwrap()
+        .unwrap()
+        .file;
+    assert!(refreshed.has_thumbnail);
+    assert!(refreshed.thumb_encrypted_size_bytes.is_some());
+
+    let webp = service
+        .decrypt_thumbnail(&init.master_key, &uploaded.file_id)
+        .await
+        .unwrap()
+        .expect("backfilled thumbnail should decrypt");
+    assert_eq!(&webp[0..4], b"RIFF");
+    assert_eq!(&webp[8..12], b"WEBP");
+}
+
+#[tokio::test]
+async fn rotate_passphrase_verified_checks_current_passphrase() {
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(storage, local_store, secrets, "linux-dev-rotate");
+
+    let init = service
+        .init_new_vault("old-passphrase-123!", "Linux Rotate", false)
+        .await
+        .unwrap();
+
+    // Wrong current passphrase fails cleanly
+    let err = service
+        .rotate_passphrase_verified("wrong-passphrase", &init.master_key, "new-passphrase-456!")
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::WrongPassphraseOrKey);
+
+    // Right current passphrase succeeds
+    let summary = service
+        .rotate_passphrase_verified(
+            "old-passphrase-123!",
+            &init.master_key,
+            "new-passphrase-456!",
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.vault_id, init.summary.vault_id);
+
+    // Old passphrase rejected, new passphrase unlocks
+    let old_err = service
+        .unlock_with_passphrase("old-passphrase-123!", "Linux Rotate", false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(old_err, CoreError::WrongPassphraseOrKey);
+
+    let unlocked = service
+        .unlock_with_passphrase("new-passphrase-456!", "Linux Rotate", false, false)
+        .await
+        .unwrap();
+    assert_eq!(unlocked.master_key.as_bytes(), init.master_key.as_bytes());
 }

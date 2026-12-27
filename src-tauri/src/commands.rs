@@ -22,15 +22,17 @@ use ciphersilo_core::vault::{
     wipe_preview_cache, DesktopConfig, VaultService, MAIN_ROOT_FOLDER_ID,
 };
 use tauri::{Emitter, State};
+use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::dto::{
-    dedupe_download_path, is_valid_webp, sanitize_error, AppInfo, BackupRuleDto, BootstrapState,
-    ConnectRequest, DashboardSnapshotDto, DeviceProfileDto, DownloadResultDto, InitVaultResultDto,
-    MoveFileResultDto, PassphraseStrengthDto, ProbeResultDto, ReconciliationResultDto,
-    RuleBackupResultDto, SettingsDto, SyncCycleResultDto, TransferTaskDto, UsageSummaryDto,
-    VaultContentsDto, VaultFileDto, VaultFolderDto,
+    dedupe_download_path, format_redacted_usage_report, is_valid_webp, sanitize_error, AppInfo,
+    BackupRuleDto, BootstrapState, ConnectRequest, DashboardSnapshotDto, DeviceProfileDto,
+    DownloadResultDto, InitVaultResultDto, MoveFileResultDto, PassphraseStrengthDto,
+    ProbeResultDto, ReconciliationResultDto, RuleBackupResultDto, SettingsDto, SyncCycleResultDto,
+    ThumbnailBackfillProgressDto, TransferTaskDto, UsageSummaryDto, VaultContentsDto, VaultFileDto,
+    VaultFolderDto,
 };
 use crate::notify::{format_sync_error_notification, send_notification_if_enabled};
 use crate::state::{build_storage_provider, config_path, credentials_key, staging_dir, AppState};
@@ -56,6 +58,7 @@ fn build_bootstrap_state(
     state: &AppState,
     config: Option<&DesktopConfig>,
     unlocked: bool,
+    last_sync_epoch_ms: Option<i64>,
 ) -> BootstrapState {
     let (has_cached_credentials, has_cached_master_key) = match config {
         Some(cfg) => {
@@ -103,6 +106,10 @@ fn build_bootstrap_state(
             .unwrap_or_else(|| "system".to_owned()),
         minimize_to_tray: config.map(|c| c.minimize_to_tray).unwrap_or(true),
         notifications_enabled: config.map(|c| c.notifications_enabled).unwrap_or(true),
+        sync_interval_hours: config
+            .map(|c| c.sync_interval_hours)
+            .unwrap_or_else(|| state.sync_interval_hours()),
+        last_sync_epoch_ms,
     }
 }
 
@@ -151,7 +158,11 @@ fn build_bucket_config(request: &ConnectRequest) -> Result<BucketConfig, String>
     bucket_cfg.map_err(|err| sanitize_error(&err))
 }
 
-fn settings_from_config(config: Option<&DesktopConfig>) -> SettingsDto {
+fn settings_from_config(
+    config: Option<&DesktopConfig>,
+    sync_interval_hours: u32,
+    last_sync_epoch_ms: Option<i64>,
+) -> SettingsDto {
     SettingsDto {
         preset: config.map(|c| c.preset),
         endpoint_url: config.map(|c| c.endpoint_url.clone()),
@@ -173,6 +184,10 @@ fn settings_from_config(config: Option<&DesktopConfig>) -> SettingsDto {
             .unwrap_or_else(|| "system".to_owned()),
         minimize_to_tray: config.map(|c| c.minimize_to_tray).unwrap_or(true),
         notifications_enabled: config.map(|c| c.notifications_enabled).unwrap_or(true),
+        sync_interval_hours: config
+            .map(|c| c.sync_interval_hours)
+            .unwrap_or(sync_interval_hours),
+        last_sync_epoch_ms,
     }
 }
 
@@ -193,6 +208,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         &state,
         session.config.as_ref(),
         session.master_key.is_some(),
+        session.last_sync_epoch_ms,
     ))
 }
 
@@ -313,6 +329,10 @@ pub async fn probe_and_connect(
             .as_ref()
             .map(|c| c.notifications_enabled)
             .unwrap_or(true),
+        sync_interval_hours: existing_cfg
+            .as_ref()
+            .map(|c| c.sync_interval_hours)
+            .unwrap_or(6),
     };
 
     let storage =
@@ -451,7 +471,12 @@ pub async fn unlock_with_passphrase(
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
     session.restart_watcher(state.watcher_notify.clone());
-    Ok(build_bootstrap_state(&state, session.config.as_ref(), true))
+    Ok(build_bootstrap_state(
+        &state,
+        session.config.as_ref(),
+        true,
+        session.last_sync_epoch_ms,
+    ))
 }
 
 #[tauri::command]
@@ -497,7 +522,12 @@ pub async fn unlock_with_recovery(
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
     session.restart_watcher(state.watcher_notify.clone());
-    Ok(build_bootstrap_state(&state, session.config.as_ref(), true))
+    Ok(build_bootstrap_state(
+        &state,
+        session.config.as_ref(),
+        true,
+        session.last_sync_epoch_ms,
+    ))
 }
 
 #[tauri::command]
@@ -528,6 +558,7 @@ pub async fn disconnect_bucket(state: State<'_, AppState>) -> Result<(), String>
 
     state.set_minimize_to_tray(true);
     state.set_notifications_enabled(true);
+    state.set_sync_interval_hours(6);
     state.set_tray_pause_label(false);
 
     let cfg_path = config_path(&state.paths);
@@ -1169,7 +1200,14 @@ pub async fn update_settings(
     friendly_name: Option<String>,
     minimize_to_tray: Option<bool>,
     notifications_enabled: Option<bool>,
+    sync_interval_hours: Option<u32>,
 ) -> Result<SettingsDto, String> {
+    if let Some(hours) = sync_interval_hours {
+        if !matches!(hours, 0 | 1 | 6 | 24) {
+            return Err("Invalid sync interval. Expected 0, 1, 6, or 24 hours.".to_owned());
+        }
+    }
+
     let mut session = state.session.lock().await;
     if let Some(cfg) = session.config.as_mut() {
         if let Some(dir) = download_dir {
@@ -1198,6 +1236,10 @@ pub async fn update_settings(
             cfg.notifications_enabled = notif;
             state.set_notifications_enabled(notif);
         }
+        if let Some(hours) = sync_interval_hours {
+            cfg.sync_interval_hours = hours;
+            state.set_sync_interval_hours(hours);
+        }
         cfg.save(&config_path(&state.paths))
             .map_err(|err| sanitize_error(&err))?;
     } else {
@@ -1207,15 +1249,24 @@ pub async fn update_settings(
         if let Some(notif) = notifications_enabled {
             state.set_notifications_enabled(notif);
         }
+        if let Some(hours) = sync_interval_hours {
+            state.set_sync_interval_hours(hours);
+        }
     }
-    Ok(settings_from_config(session.config.as_ref()))
+    Ok(settings_from_config(
+        session.config.as_ref(),
+        state.sync_interval_hours(),
+        session.last_sync_epoch_ms,
+    ))
 }
 
 #[tauri::command]
 pub async fn rotate_passphrase(
     state: State<'_, AppState>,
+    current_passphrase: Option<String>,
     new_passphrase: String,
 ) -> Result<(), String> {
+    let current_passphrase = current_passphrase.map(Zeroizing::new);
     let new_passphrase = Zeroizing::new(new_passphrase);
     if new_passphrase.is_empty() {
         return Err("New passphrase must not be empty.".to_owned());
@@ -1228,11 +1279,123 @@ pub async fn rotate_passphrase(
             .map_err(|err| sanitize_error(&err))?
     };
 
-    service
-        .rotate_passphrase(&mk, &new_passphrase)
+    match current_passphrase.as_ref().map(|s| s.as_str()) {
+        Some("") => return Err("Current passphrase must not be empty.".to_owned()),
+        Some(curr) => {
+            service
+                .rotate_passphrase_verified(curr, &mk, &new_passphrase)
+                .await
+                .map_err(|err| sanitize_error(&err))?;
+        }
+        None => {
+            service
+                .rotate_passphrase(&mk, &new_passphrase)
+                .await
+                .map_err(|err| sanitize_error(&err))?;
+        }
+    }
+    Ok(())
+}
+
+struct ThumbBackfillGuard<'a>(&'a AppState);
+
+impl Drop for ThumbBackfillGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_thumb_backfill();
+    }
+}
+
+#[tauri::command]
+pub async fn generate_missing_thumbnails(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ThumbnailBackfillProgressDto, String> {
+    if !state.try_begin_thumb_backfill() {
+        return Err("Thumbnail backfill is already running.".to_owned());
+    }
+    let _guard = ThumbBackfillGuard(&state);
+
+    let (service, mk, _store, _cfg) = {
+        let session = state.session.lock().await;
+        session
+            .unlocked_context(state.secret_store.clone())
+            .map_err(|err| sanitize_error(&err))?
+    };
+
+    let cancel = state.thumb_backfill_cancel();
+    let app_handle = app.clone();
+    let progress = service
+        .generate_missing_thumbnails(&mk, cancel, move |p| {
+            let _ = app_handle.emit(
+                "ciphersilo://thumb-backfill-progress",
+                ThumbnailBackfillProgressDto::from(p.clone()),
+            );
+        })
         .await
         .map_err(|err| sanitize_error(&err))?;
+
+    if progress.generated > 0 {
+        let _ = app.emit("ciphersilo://sync-updated", ());
+    }
+
+    Ok(ThumbnailBackfillProgressDto::from(progress))
+}
+
+#[tauri::command]
+pub fn cancel_thumbnail_backfill(state: State<'_, AppState>) -> Result<(), String> {
+    state.cancel_thumb_backfill();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_redacted_usage_report(state: State<'_, AppState>) -> Result<String, String> {
+    let service = {
+        let session = state.session.lock().await;
+        session
+            .unlocked_context(state.secret_store.clone())
+            .map_err(|err| sanitize_error(&err))?
+            .0
+    };
+
+    let usage = service
+        .usage_summary(UsageTimeframe::AllTime)
+        .map_err(|err| sanitize_error(&err))?;
+    let info = app_info();
+    let generated_at = Utc::now().to_rfc3339();
+    Ok(format_redacted_usage_report(&info, &usage, &generated_at))
+}
+
+#[tauri::command]
+pub async fn save_redacted_usage_report(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Report destination path must not be empty.".to_owned());
+    }
+
+    let report = get_redacted_usage_report(state).await?;
+    std::fs::write(trimmed, report.as_bytes())
+        .map_err(|err| format!("Failed to save redacted usage report: {err}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let allowed = matches!(
+        url.as_str(),
+        "https://github.com/caleb-ms/ciphersilo-desktop"
+            | "https://github.com/caleb-ms/ciphersilo-desktop/issues"
+            | "https://ciphersilo.calebms.com"
+            | "https://ciphersilo.calebms.com/privacy"
+    );
+    if !allowed {
+        return Err("URL is not in the permitted external link allowlist.".to_owned());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|err| format!("Failed to open external link: {err}"))
 }
 
 #[tauri::command]

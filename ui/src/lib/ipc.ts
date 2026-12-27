@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 export type ProviderPreset =
   | "CloudflareR2"
@@ -37,6 +37,8 @@ export interface BootstrapState {
   themeMode: ThemeMode;
   minimizeToTray: boolean;
   notificationsEnabled: boolean;
+  syncIntervalHours: number;
+  lastSyncEpochMs: number | null;
 }
 
 export interface ConnectRequest {
@@ -205,6 +207,8 @@ export interface SettingsDto {
   themeMode: ThemeMode;
   minimizeToTray: boolean;
   notificationsEnabled: boolean;
+  syncIntervalHours: number;
+  lastSyncEpochMs: number | null;
 }
 
 export interface ReconciliationResultDto {
@@ -218,6 +222,15 @@ export interface RuleBackupResultDto {
   deduplicatedCount: number;
   uploadedCount: number;
   failedCount: number;
+}
+
+export interface ThumbnailBackfillProgressDto {
+  total: number;
+  processed: number;
+  generated: number;
+  skipped: number;
+  failed: number;
+  cancelled: boolean;
 }
 
 export const ipc = {
@@ -313,10 +326,27 @@ export const ipc = {
     friendlyName?: string;
     minimizeToTray?: boolean;
     notificationsEnabled?: boolean;
+    syncIntervalHours?: number;
   }) => invoke<SettingsDto>("update_settings", settings),
-  rotatePassphrase: (newPassphrase: string) =>
-    invoke<void>("rotate_passphrase", { newPassphrase }),
+  rotatePassphrase: (currentPassphrase: string, newPassphrase: string) =>
+    invoke<void>("rotate_passphrase", { currentPassphrase, newPassphrase }),
   rebuildLocalIndex: () => invoke<SyncCycleResultDto>("rebuild_local_index"),
+  generateMissingThumbnails: () =>
+    invoke<ThumbnailBackfillProgressDto>("generate_missing_thumbnails"),
+  cancelThumbnailBackfill: () => invoke<void>("cancel_thumbnail_backfill"),
+  getRedactedUsageReport: () => invoke<string>("get_redacted_usage_report"),
+  saveRedactedUsageReport: (path: string) =>
+    invoke<void>("save_redacted_usage_report", { path }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  pickSaveReportPath: async (): Promise<string | null> => {
+    const selected = await save({
+      defaultPath: "ciphersilo-usage-report.txt",
+      filters: [{ name: "Text Report", extensions: ["txt"] }],
+      title: "Save Redacted Usage Report",
+    });
+    return selected ?? null;
+  },
 
   pickFiles: async (): Promise<string[]> => {
     const selected = await open({

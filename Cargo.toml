@@ -28,6 +28,7 @@ futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust", "windows-native", "apple-native"] }
 md-5 = "0.10"
 notify = "7"
@@ -44,4 +45,5 @@ tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
 unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+webp = "0.3"
 zeroize = { version = "1", features = ["derive"] }

@@ -115,6 +115,9 @@ export function App() {
     setSyncing(true);
     try {
       const res = await ipc.syncNow();
+      setBootstrap((prev) =>
+        prev ? { ...prev, lastSyncEpochMs: res.syncedAtEpochMs } : prev,
+      );
       setSyncVersion((v) => v + 1);
       showToast(
         res.appliedOpCount > 0
@@ -253,6 +256,7 @@ export function App() {
     return (
       <>
         <OnboardingView
+          platform={appInfo?.platform}
           onVaultInitialized={async () => {
             await refreshBootstrap();
             setActiveTab("dashboard");
@@ -296,6 +300,7 @@ export function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         bucketName={bootstrap.bucketName ?? "CipherSilo"}
+        preset={bootstrap.preset}
         syncing={syncing}
         onSyncNow={() => void handleSyncNow()}
         onLock={() => void handleLock()}
