@@ -1,4 +1,4 @@
-import type { DeviceProfileDto, VaultFolderDto } from "./ipc";
+import type { DeviceProfileDto, ProviderPreset, VaultFolderDto } from "./ipc";
 
 export type MediaFilter = "All" | "Photos" | "Videos" | "Audio" | "Files";
 
@@ -293,4 +293,134 @@ export function defaultLocalFolderPlaceholder(
     return "C:\\Users\\you\\Pictures";
   }
   return "~/Pictures";
+}
+
+export const AWS_S3_REGIONS: { code: string; label: string }[] = [
+  { code: "us-east-1", label: "US East (N. Virginia)" },
+  { code: "us-east-2", label: "US East (Ohio)" },
+  { code: "us-west-1", label: "US West (N. California)" },
+  { code: "us-west-2", label: "US West (Oregon)" },
+  { code: "eu-west-1", label: "Europe (Ireland)" },
+  { code: "eu-west-2", label: "Europe (London)" },
+  { code: "eu-west-3", label: "Europe (Paris)" },
+  { code: "eu-central-1", label: "Europe (Frankfurt)" },
+  { code: "eu-north-1", label: "Europe (Stockholm)" },
+  { code: "ap-south-1", label: "Asia Pacific (Mumbai)" },
+  { code: "ap-southeast-1", label: "Asia Pacific (Singapore)" },
+  { code: "ap-southeast-2", label: "Asia Pacific (Sydney)" },
+  { code: "ap-northeast-1", label: "Asia Pacific (Tokyo)" },
+  { code: "ap-northeast-2", label: "Asia Pacific (Seoul)" },
+  { code: "ca-central-1", label: "Canada (Central)" },
+  { code: "sa-east-1", label: "South America (São Paulo)" },
+];
+
+/**
+ * Parses a Backblaze B2 S3-compatible endpoint URL (`https://s3.<region>.backblazeb2.com`)
+ * and returns the lowercase region string, or `null` if invalid.
+ */
+export function deriveBackblazeRegion(endpointUrl: string): string | null {
+  const trimmed = endpointUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  const match = /^s3\.([a-z0-9-]+)\.backblazeb2\.com$/.exec(host);
+  if (!match) return null;
+  const region = match[1];
+  return region.length > 0 && !region.includes(".") ? region : null;
+}
+
+/**
+ * Builds the Cloudflare R2 S3-compatible endpoint URL for an Account ID.
+ */
+export function buildCloudflareR2Endpoint(accountId: string): string {
+  const trimmed = accountId.trim();
+  return trimmed ? `https://${trimmed}.r2.cloudflarestorage.com` : "";
+}
+
+/**
+ * Builds the standard AWS S3 regional endpoint URL.
+ */
+export function buildAwsS3Endpoint(region: string): string {
+  const trimmed = region.trim();
+  return trimmed ? `https://s3.${trimmed}.amazonaws.com` : "";
+}
+
+/**
+ * Generates a minimal bucket-scoped AWS IAM policy JSON for CipherSilo.
+ */
+export function buildAwsIamPolicyJson(bucketName: string): string {
+  const bucket = bucketName.trim() || "your-bucket-name";
+  return JSON.stringify(
+    {
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Effect: "Allow",
+          Action: ["s3:ListBucket"],
+          Resource: `arn:aws:s3:::${bucket}`,
+        },
+        {
+          Effect: "Allow",
+          Action: [
+            "s3:GetObject",
+            "s3:PutObject",
+            "s3:DeleteObject",
+            "s3:ListMultipartUploadParts",
+            "s3:AbortMultipartUpload",
+          ],
+          Resource: `arn:aws:s3:::${bucket}/*`,
+        },
+      ],
+    },
+    null,
+    2,
+  );
+}
+
+/**
+ * Returns a human-readable display name for a storage provider preset.
+ */
+export function formatProviderName(preset?: ProviderPreset | null): string {
+  switch (preset) {
+    case "CloudflareR2":
+      return "Cloudflare R2";
+    case "BackblazeB2":
+      return "Backblaze B2";
+    case "AwsS3":
+      return "AWS S3";
+    case "CustomS3":
+      return "Custom S3";
+    default:
+      return "S3 Storage";
+  }
+}
+
+/**
+ * Formats the time remaining until the next scheduled background sync.
+ */
+export function formatNextScheduledSync(
+  lastSyncEpochMs: number | null,
+  intervalHours: number,
+  nowEpochMs: number = Date.now(),
+): string {
+  if (intervalHours === 0) return "Manual only";
+  if (!lastSyncEpochMs || lastSyncEpochMs <= 0) {
+    return "Pending first sync";
+  }
+  const remainingMs = lastSyncEpochMs + intervalHours * 3_600_000 - nowEpochMs;
+  if (remainingMs <= 0) return "Due shortly";
+  if (remainingMs < 60_000) return "~<1m";
+  if (remainingMs < 3_600_000) {
+    return `~${Math.ceil(remainingMs / 60_000)}m`;
+  }
+  const totalMinutes = Math.round(remainingMs / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes === 0 ? `~${hours}h` : `~${hours}h ${minutes}m`;
 }
