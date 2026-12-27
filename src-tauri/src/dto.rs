@@ -13,7 +13,10 @@ use ciphersilo_core::models::{
     TransferTask, UsageSummary, VaultFile, VaultFolder,
 };
 use ciphersilo_core::sync::SyncCycleResult;
-use ciphersilo_core::vault::{DesktopConfig, RuleBackupSummary, ThumbnailBackfillProgress};
+use ciphersilo_core::vault::{
+    DesktopConfig, RuleBackupSummary, ThumbCacheClearStats, ThumbCacheStats,
+    ThumbnailBackfillProgress,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -501,6 +504,40 @@ impl From<ThumbnailBackfillProgress> for ThumbnailBackfillProgressDto {
             skipped: p.skipped,
             failed: p.failed,
             cancelled: p.cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbCacheStatsDto {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub max_bytes: u64,
+}
+
+impl From<ThumbCacheStats> for ThumbCacheStatsDto {
+    fn from(s: ThumbCacheStats) -> Self {
+        Self {
+            file_count: s.file_count,
+            total_bytes: s.total_bytes,
+            max_bytes: s.max_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbCacheClearDto {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
+impl From<ThumbCacheClearStats> for ThumbCacheClearDto {
+    fn from(s: ThumbCacheClearStats) -> Self {
+        Self {
+            removed_files: s.removed_files,
+            freed_bytes: s.freed_bytes,
         }
     }
 }

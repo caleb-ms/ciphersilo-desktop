@@ -603,6 +603,15 @@ impl JournalSyncEngine {
                 continue;
             }
 
+            if let Some(last_modified) = obj.last_modified_epoch_ms {
+                if let Some(existing) = self.local_store.get_device_profile(stem)? {
+                    if last_modified <= existing.last_sync_epoch_ms {
+                        remote_device_ids.insert(existing.device_id);
+                        continue;
+                    }
+                }
+            }
+
             let raw = match self.storage.get_object(&obj.key).await {
                 Ok(bytes) => bytes,
                 Err(CoreError::ObjectNotFound(_)) => continue,

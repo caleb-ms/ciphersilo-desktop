@@ -41,4 +41,9 @@ impl AppPaths {
     pub fn media_preview_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("media_preview")
     }
+
+    /// Path to the bounded encrypted cloud thumbnail disk cache (`thumb_cache` inside `cache_dir`).
+    pub fn thumb_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("thumb_cache")
+    }
 }

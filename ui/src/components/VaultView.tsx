@@ -39,6 +39,27 @@ import {
 
 const MAIN_ROOT_FOLDER_ID = "main-root";
 const FILTER_CHIPS: MediaFilter[] = ["All", "Photos", "Videos", "Audio", "Files"];
+const MAX_THUMB_CACHE_ENTRIES = 200;
+
+function thumbCacheGet(cache: Map<string, string>, fileId: string): string | null {
+  const value = cache.get(fileId);
+  if (value === undefined) return null;
+  cache.delete(fileId);
+  cache.set(fileId, value);
+  return value;
+}
+
+function thumbCacheSet(cache: Map<string, string>, fileId: string, dataUrl: string): void {
+  if (cache.has(fileId)) {
+    cache.delete(fileId);
+  } else if (cache.size >= MAX_THUMB_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(fileId, dataUrl);
+}
 
 interface VaultViewProps {
   syncVersion: number;
@@ -76,16 +97,34 @@ function FileIcon({ mimeType, displayName, size = 28 }: { mimeType: string; disp
   return <File size={size} />;
 }
 
-function LazyThumb({ file }: { file: VaultFileDto }) {
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
+function LazyThumb({
+  file,
+  cacheRef,
+}: {
+  file: VaultFileDto;
+  cacheRef: React.MutableRefObject<Map<string, string>>;
+}) {
+  const [dataUrl, setDataUrl] = useState<string | null>(() =>
+    file.hasThumbnail ? thumbCacheGet(cacheRef.current, file.fileId) : null,
+  );
 
   useEffect(() => {
-    if (!file.hasThumbnail) return;
+    if (!file.hasThumbnail) {
+      setDataUrl(null);
+      return;
+    }
+    const cached = thumbCacheGet(cacheRef.current, file.fileId);
+    if (cached) {
+      setDataUrl(cached);
+      return;
+    }
     let cancelled = false;
     void ipc
       .getThumbnailDataUrl(file.fileId)
       .then((url) => {
-        if (!cancelled && url) setDataUrl(url);
+        if (!url) return;
+        thumbCacheSet(cacheRef.current, file.fileId, url);
+        if (!cancelled) setDataUrl(url);
       })
       .catch(() => {
         // Fallback silently to icon if thumbnail cannot be loaded.
@@ -93,7 +132,7 @@ function LazyThumb({ file }: { file: VaultFileDto }) {
     return () => {
       cancelled = true;
     };
-  }, [file.fileId, file.hasThumbnail]);
+  }, [cacheRef, file.fileId, file.hasThumbnail]);
 
   if (dataUrl) {
     return <img src={dataUrl} alt={file.displayName} loading="lazy" />;
@@ -115,6 +154,14 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
   const [filter, setFilter] = useState<MediaFilter>("All");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const requestIdRef = useRef(0);
+  const thumbCacheRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const cache = thumbCacheRef.current;
+    return () => {
+      cache.clear();
+    };
+  }, []);
 
   const trimmedSearch = search.trim();
   const isSearching = trimmedSearch.length > 0;
@@ -525,7 +572,7 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
               {filteredFiles.map((file) => (
                 <article key={file.fileId} className="item-card">
                   <div className="item-thumb">
-                    <LazyThumb file={file} />
+                    <LazyThumb file={file} cacheRef={thumbCacheRef} />
                   </div>
                   <div className="item-body">
                     <div className="item-title" title={file.displayName}>

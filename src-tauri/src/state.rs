@@ -1,6 +1,7 @@
 //! Managed Tauri application state holding non-secret config, SQLite store,
 //! S3 storage provider, zeroized `MasterKey`, and active `FolderWatcher`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -12,7 +13,10 @@ use ciphersilo_core::keyring::{credentials_secret_key, OsKeyringStore, SecretSto
 use ciphersilo_core::models::{BackupSourceType, StorageCredentials};
 use ciphersilo_core::storage::S3StorageProvider;
 use ciphersilo_core::sync::FolderWatcher;
-use ciphersilo_core::vault::{wipe_preview_cache, DesktopConfig, VaultService};
+use ciphersilo_core::vault::{
+    wipe_preview_cache, DesktopConfig, ThumbnailDiskCache, VaultService,
+    DEFAULT_THUMB_CACHE_MAX_BYTES,
+};
 use tauri::menu::MenuItem;
 use tokio::sync::{Mutex, Notify};
 
@@ -70,6 +74,7 @@ impl SessionState {
     pub fn build_vault_service(
         &self,
         secret_store: Arc<dyn SecretStore>,
+        thumb_cache: Arc<ThumbnailDiskCache>,
     ) -> Result<VaultService, CoreError> {
         let config = self.config.as_ref().ok_or_else(|| {
             CoreError::InvalidConfig("no bucket is currently configured".to_owned())
@@ -88,13 +93,15 @@ impl SessionState {
             secret_store,
             config.device_id.clone(),
             env!("CARGO_PKG_VERSION"),
-        ))
+        )
+        .with_thumb_cache(thumb_cache))
     }
 
     /// Clones unlocked handles so async commands can release the session mutex before I/O.
     pub fn unlocked_context(
         &self,
         secret_store: Arc<dyn SecretStore>,
+        thumb_cache: Arc<ThumbnailDiskCache>,
     ) -> Result<
         (
             VaultService,
@@ -108,7 +115,7 @@ impl SessionState {
             .master_key
             .clone()
             .ok_or(CoreError::AuthenticationFailed)?;
-        let service = self.build_vault_service(secret_store)?;
+        let service = self.build_vault_service(secret_store, thumb_cache)?;
         let store = self
             .store
             .clone()
@@ -119,9 +126,9 @@ impl SessionState {
         Ok((service, master_key, store, config))
     }
 
-    /// Rebuilds the filesystem watcher for all enabled `FsPath` backup rules that exist on disk
-    /// and bridges change notifications to `watcher_notify`.
-    pub fn restart_watcher(&mut self, watcher_notify: Arc<Notify>) {
+    /// Rebuilds the filesystem watcher for all enabled `FsPath` backup rules that exist on disk,
+    /// excluding CipherSilo app/data/cache/download directories, and bridges events to `watcher_notify`.
+    pub fn restart_watcher(&mut self, paths: &AppPaths, watcher_notify: Arc<Notify>) {
         self.watcher = None;
         if self.master_key.is_none() || self.sync_paused {
             return;
@@ -141,7 +148,28 @@ impl SessionState {
         if dirs.is_empty() {
             return;
         }
-        if let Ok((watcher, mut rx)) = FolderWatcher::watch(&dirs) {
+
+        let mut excluded_roots = Vec::new();
+        let mut push_root = |root: PathBuf| {
+            if !excluded_roots.contains(&root) {
+                if let Ok(canon) = std::fs::canonicalize(&root) {
+                    if !excluded_roots.contains(&canon) {
+                        excluded_roots.push(canon);
+                    }
+                }
+                if !excluded_roots.contains(&root) {
+                    excluded_roots.push(root);
+                }
+            }
+        };
+        push_root(paths.data_dir.clone());
+        push_root(paths.config_dir.clone());
+        push_root(paths.cache_dir.clone());
+        if let Some(cfg) = self.config.as_ref() {
+            push_root(cfg.download_dir.clone());
+        }
+
+        if let Ok((watcher, mut rx)) = FolderWatcher::watch_filtered(&dirs, excluded_roots) {
             self.watcher = Some(watcher);
             tauri::async_runtime::spawn(async move {
                 while rx.recv().await.is_some() {
@@ -161,6 +189,10 @@ pub struct AppState {
     minimize_to_tray: AtomicBool,
     notifications_enabled: AtomicBool,
     sync_interval_hours: AtomicU32,
+    sync_paused: AtomicBool,
+    pub sync_lock: Arc<Mutex<()>>,
+    pub thumb_in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub thumb_cache: Arc<ThumbnailDiskCache>,
     pub watcher_notify: Arc<Notify>,
     pub schedule_notify: Arc<Notify>,
     thumb_backfill_running: AtomicBool,
@@ -176,6 +208,11 @@ impl AppState {
         let _ = std::fs::create_dir_all(&paths.data_dir);
         let _ = std::fs::create_dir_all(&paths.config_dir);
         let _ = std::fs::create_dir_all(&paths.cache_dir);
+
+        let thumb_cache = Arc::new(ThumbnailDiskCache::new(
+            paths.thumb_cache_dir(),
+            DEFAULT_THUMB_CACHE_MAX_BYTES,
+        ));
 
         let secret_store: Arc<dyn SecretStore> = Arc::new(OsKeyringStore::new());
         let cfg_path = config_path(&paths);
@@ -214,12 +251,24 @@ impl AppState {
             minimize_to_tray: AtomicBool::new(minimize_to_tray),
             notifications_enabled: AtomicBool::new(notifications_enabled),
             sync_interval_hours: AtomicU32::new(sync_interval_hours),
+            sync_paused: AtomicBool::new(false),
+            sync_lock: Arc::new(Mutex::new(())),
+            thumb_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            thumb_cache,
             watcher_notify: Arc::new(Notify::new()),
             schedule_notify: Arc::new(Notify::new()),
             thumb_backfill_running: AtomicBool::new(false),
             thumb_backfill_cancel: Arc::new(AtomicBool::new(false)),
             pause_menu_item: std::sync::Mutex::new(None),
         })
+    }
+
+    pub fn is_sync_paused(&self) -> bool {
+        self.sync_paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sync_paused_flag(&self, paused: bool) {
+        self.sync_paused.store(paused, Ordering::Relaxed);
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -302,5 +351,79 @@ impl AppState {
             session.clear_sensitive();
         }
         let _ = wipe_preview_cache(&self.paths.media_preview_cache_dir());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciphersilo_core::keyring::InMemorySecretStore;
+    use ciphersilo_core::models::{AddressingStyle, ProviderPreset};
+
+    fn test_app_state() -> AppState {
+        let base = std::env::temp_dir().join(format!("cs-state-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths {
+            data_dir: base.join("data"),
+            config_dir: base.join("config"),
+            cache_dir: base.join("cache"),
+        };
+        let thumb_cache = Arc::new(ThumbnailDiskCache::new(
+            paths.thumb_cache_dir(),
+            DEFAULT_THUMB_CACHE_MAX_BYTES,
+        ));
+        AppState {
+            paths,
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            session: Mutex::new(SessionState::default()),
+            quitting: AtomicBool::new(false),
+            minimize_to_tray: AtomicBool::new(true),
+            notifications_enabled: AtomicBool::new(true),
+            sync_interval_hours: AtomicU32::new(6),
+            sync_paused: AtomicBool::new(false),
+            sync_lock: Arc::new(Mutex::new(())),
+            thumb_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            thumb_cache,
+            watcher_notify: Arc::new(Notify::new()),
+            schedule_notify: Arc::new(Notify::new()),
+            thumb_backfill_running: AtomicBool::new(false),
+            thumb_backfill_cancel: Arc::new(AtomicBool::new(false)),
+            pause_menu_item: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn default_sync_interval_paused_flag_and_single_flight_lock() {
+        let state = test_app_state();
+        assert_eq!(state.sync_interval_hours(), 6);
+
+        let raw_cfg = serde_json::json!({
+            "preset": ProviderPreset::CloudflareR2,
+            "endpoint_url": "https://acct.r2.cloudflarestorage.com",
+            "bucket_name": "bucket",
+            "region": "auto",
+            "addressing_style": AddressingStyle::PathStyle,
+            "device_id": "dev-1",
+            "friendly_name": "Desktop",
+            "vault_id": null
+        });
+        let parsed: DesktopConfig = serde_json::from_value(raw_cfg).unwrap();
+        assert_eq!(parsed.sync_interval_hours, 6);
+
+        assert!(!state.is_sync_paused());
+        state.set_sync_paused_flag(true);
+        assert!(state.is_sync_paused());
+        state.set_sync_paused_flag(false);
+        assert!(!state.is_sync_paused());
+
+        let guard = state.sync_lock.try_lock().expect("first lock succeeds");
+        assert!(
+            state.sync_lock.try_lock().is_err(),
+            "overlapping sync_lock acquisition must be blocked"
+        );
+        drop(guard);
+        assert!(
+            state.sync_lock.try_lock().is_ok(),
+            "sync_lock should be released after drop"
+        );
     }
 }

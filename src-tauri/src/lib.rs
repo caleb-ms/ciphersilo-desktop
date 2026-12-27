@@ -80,6 +80,8 @@ pub fn run() {
             commands::rebuild_local_index,
             commands::generate_missing_thumbnails,
             commands::cancel_thumbnail_backfill,
+            commands::get_thumbnail_cache_stats,
+            commands::clear_thumbnail_cache,
             commands::get_redacted_usage_report,
             commands::save_redacted_usage_report,
             commands::open_external_url,

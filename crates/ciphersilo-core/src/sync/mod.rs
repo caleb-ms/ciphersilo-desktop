@@ -12,4 +12,4 @@ pub mod watcher;
 pub use journal::{JournalSyncEngine, PullSummary, SyncCycleResult, DEFAULT_COMPACTION_THRESHOLD};
 pub use lww::LwwMergePolicy;
 pub use reconcile::LocalReconciliationEngine;
-pub use watcher::FolderWatcher;
+pub use watcher::{is_relevant_fs_event, FolderWatcher};
