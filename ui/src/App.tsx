@@ -316,7 +316,11 @@ export function App() {
           <VaultView syncVersion={syncVersion} onToast={showToast} />
         )}
         {activeTab === "rules" && (
-          <SyncRulesView syncVersion={syncVersion} onToast={showToast} />
+          <SyncRulesView
+            syncVersion={syncVersion}
+            platform={appInfo?.platform}
+            onToast={showToast}
+          />
         )}
         {activeTab === "settings" && (
           <SettingsView

@@ -34,6 +34,15 @@ pub trait VaultLocalStore: Send + Sync {
     fn get_all_file_records_including_deleted(&self) -> Result<Vec<StoredFileRecord>, CoreError>;
     fn count_active_references_to_blob(&self, blob_id: &str) -> Result<usize, CoreError>;
     fn upsert_file_record(&self, record: &StoredFileRecord) -> Result<(), CoreError>;
+    fn update_file_local_presence(
+        &self,
+        file_id: &str,
+        local_uri: Option<&str>,
+        state: LocalPresenceState,
+        checked_at_epoch_ms: i64,
+    ) -> Result<(), CoreError>;
+    fn search_active_folders(&self, query: &str) -> Result<Vec<VaultFolder>, CoreError>;
+    fn search_active_files(&self, query: &str) -> Result<Vec<VaultFile>, CoreError>;
 
     // Backup rules
     fn get_backup_rules(&self) -> Result<Vec<BackupRule>, CoreError>;
@@ -130,6 +139,20 @@ fn bool_to_i64(value: bool) -> i64 {
     } else {
         0
     }
+}
+
+fn escape_like_pattern(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len());
+    for ch in query.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 fn row_to_folder(row: &Row<'_>) -> rusqlite::Result<VaultFolder> {
@@ -500,6 +523,56 @@ impl VaultLocalStore for SqliteVaultStore {
         )
         .map_err(|e| db_err("upsert_file_record", e))?;
         Ok(())
+    }
+
+    fn update_file_local_presence(
+        &self,
+        file_id: &str,
+        local_uri: Option<&str>,
+        state: LocalPresenceState,
+        checked_at_epoch_ms: i64,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE files SET local_uri = ?2, local_presence_state = ?3, local_last_checked_at_epoch_ms = ?4 WHERE file_id = ?1",
+            params![file_id, local_uri, state.as_str(), checked_at_epoch_ms],
+        )
+        .map_err(|e| db_err("update_file_local_presence", e))?;
+        Ok(())
+    }
+
+    fn search_active_folders(&self, query: &str) -> Result<Vec<VaultFolder>, CoreError> {
+        let pattern = format!("%{}%", escape_like_pattern(query));
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {FOLDER_COLUMNS} FROM folders WHERE is_deleted = 0 AND is_main_root = 0 AND LOWER(name) LIKE LOWER(?1) ESCAPE '\\' ORDER BY name COLLATE NOCASE ASC, folder_id ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| db_err("prepare search_active_folders", e))?;
+        let rows = stmt
+            .query_map(params![pattern], row_to_folder)
+            .map_err(|e| db_err("query search_active_folders", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| db_err("read search_active_folders", e))
+    }
+
+    fn search_active_files(&self, query: &str) -> Result<Vec<VaultFile>, CoreError> {
+        let pattern = format!("%{}%", escape_like_pattern(query));
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE is_deleted = 0 AND LOWER(display_name) LIKE LOWER(?1) ESCAPE '\\' ORDER BY original_created_at_epoch_ms DESC, file_id ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| db_err("prepare search_active_files", e))?;
+        let rows = stmt
+            .query_map(params![pattern], row_to_file_record)
+            .map_err(|e| db_err("query search_active_files", e))?;
+        Ok(collect_checked(rows, "search_active_files")?
+            .into_iter()
+            .map(|r| r.file)
+            .collect())
     }
 
     fn get_backup_rules(&self) -> Result<Vec<BackupRule>, CoreError> {

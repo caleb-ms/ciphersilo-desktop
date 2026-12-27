@@ -52,6 +52,7 @@ pub fn run() {
             commands::set_sync_paused,
             commands::clear_completed_transfers,
             commands::list_vault_contents,
+            commands::search_vault,
             commands::create_folder,
             commands::rename_folder,
             commands::delete_folder,

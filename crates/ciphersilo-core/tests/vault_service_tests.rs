@@ -18,8 +18,9 @@ use ciphersilo_core::error::CoreError;
 use ciphersilo_core::keyring::{load_master_key, master_key_secret_key, InMemorySecretStore};
 use ciphersilo_core::models::{
     current_desktop_platform, AddressingStyle, BackupRule, BackupSourceType, ByteRange,
-    CompletedPart, ConnectionProbeResult, DeviceProfile, DeviceProfileDto, ManifestRecordType,
-    ObjectListPage, ObjectMetadata, ProviderPreset, StoredFileRecord, UsageTimeframe,
+    CompletedPart, ConnectionProbeResult, DeviceProfile, DeviceProfileDto, LocalPresenceState,
+    ManifestRecordType, ObjectListPage, ObjectMetadata, ProviderPreset, StoredFileRecord,
+    UsageTimeframe,
 };
 use ciphersilo_core::storage::{ByteStream, StorageProvider};
 use ciphersilo_core::vault::{
@@ -982,4 +983,173 @@ fn wipe_preview_cache_clears_contents_and_ignores_missing() {
     wipe_preview_cache(&cache).unwrap();
     assert!(cache.exists());
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn download_persists_local_presence_without_journal_and_verifies_existence_and_size() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-presence",
+    );
+
+    let init = service
+        .init_new_vault("presence-passphrase-123!", "Linux Presence", false)
+        .await
+        .unwrap();
+
+    let src = temp.path().join("passport.pdf");
+    let payload = b"0123456789abcdef0123456789abcdef".to_vec();
+    std::fs::write(&src, &payload).unwrap();
+    let uploaded = service
+        .upload_file(
+            &init.master_key,
+            &src,
+            MAIN_ROOT_FOLDER_ID,
+            Some("application/pdf"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    // Simulate another device or fresh cloud-only state.
+    local_store
+        .update_file_local_presence(&uploaded.file_id, None, LocalPresenceState::CloudOnly, 100)
+        .unwrap();
+    assert_eq!(local_store.pending_journal_op_count().unwrap(), 0);
+
+    let dl_path = temp.path().join("downloads").join("passport.pdf");
+    service
+        .download_file(&init.master_key, &uploaded.file_id, &dl_path, &staging_dir)
+        .await
+        .unwrap();
+
+    // Download persists local_uri + LocalAndBackedUp without enqueuing a journal op.
+    assert_eq!(local_store.pending_journal_op_count().unwrap(), 0);
+    let stored = local_store
+        .get_file_record_by_id(&uploaded.file_id)
+        .unwrap()
+        .unwrap()
+        .file;
+    assert_eq!(
+        stored.local_presence_state,
+        LocalPresenceState::LocalAndBackedUp
+    );
+    assert_eq!(
+        stored.local_uri.as_deref(),
+        Some(dl_path.to_string_lossy().as_ref())
+    );
+
+    // list_files returns LocalAndBackedUp while file exists with matching size.
+    let listed = service.list_files(Some(MAIN_ROOT_FOLDER_ID)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].local_presence_state,
+        LocalPresenceState::LocalAndBackedUp
+    );
+
+    // Deleting the downloaded file downgrades on next list_files call.
+    std::fs::remove_file(&dl_path).unwrap();
+    let after_delete = service.list_files(Some(MAIN_ROOT_FOLDER_ID)).unwrap();
+    assert_eq!(
+        after_delete[0].local_presence_state,
+        LocalPresenceState::CloudOnly
+    );
+    assert_eq!(after_delete[0].local_uri, None);
+    let persisted_after_delete = local_store
+        .get_file_record_by_id(&uploaded.file_id)
+        .unwrap()
+        .unwrap()
+        .file;
+    assert_eq!(
+        persisted_after_delete.local_presence_state,
+        LocalPresenceState::CloudOnly
+    );
+    assert_eq!(persisted_after_delete.local_uri, None);
+
+    // Re-download, then corrupt size on disk -> search_vault downgrades to CloudOnly.
+    service
+        .download_file(&init.master_key, &uploaded.file_id, &dl_path, &staging_dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.list_files(Some(MAIN_ROOT_FOLDER_ID)).unwrap()[0].local_presence_state,
+        LocalPresenceState::LocalAndBackedUp
+    );
+    std::fs::write(&dl_path, b"truncated").unwrap();
+    let (_, matched_files) = service.search_vault("passport").unwrap();
+    assert_eq!(matched_files.len(), 1);
+    assert_eq!(
+        matched_files[0].local_presence_state,
+        LocalPresenceState::CloudOnly
+    );
+    assert_eq!(matched_files[0].local_uri, None);
+    assert_eq!(
+        local_store
+            .get_file_record_by_id(&uploaded.file_id)
+            .unwrap()
+            .unwrap()
+            .file
+            .local_uri,
+        None
+    );
+}
+
+#[tokio::test]
+async fn search_vault_finds_nested_matches_and_handles_blank_query() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(storage, local_store.clone(), secrets, "linux-dev-search");
+
+    let init = service
+        .init_new_vault("search-passphrase-123!", "Linux Search", false)
+        .await
+        .unwrap();
+
+    let docs = service
+        .create_folder(&init.master_key, Some(MAIN_ROOT_FOLDER_ID), "Documents")
+        .await
+        .unwrap();
+    let taxes = service
+        .create_folder(&init.master_key, Some(&docs.folder_id), "Taxes 2026")
+        .await
+        .unwrap();
+
+    let file_path = temp.path().join("tax-return-2026.pdf");
+    std::fs::write(&file_path, b"tax data payload").unwrap();
+    let uploaded = service
+        .upload_file(
+            &init.master_key,
+            &file_path,
+            &taxes.folder_id,
+            Some("application/pdf"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    // Blank query returns empty.
+    let (empty_folders, empty_files) = service.search_vault("   ").unwrap();
+    assert!(empty_folders.is_empty());
+    assert!(empty_files.is_empty());
+
+    // Remove local source file so search_vault proves it runs verify_local_presence.
+    std::fs::remove_file(&file_path).unwrap();
+
+    let (folders, files) = service.search_vault("2026").unwrap();
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].folder_id, taxes.folder_id);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_id, uploaded.file_id);
+    assert_eq!(files[0].local_presence_state, LocalPresenceState::CloudOnly);
+    assert_eq!(files[0].local_uri, None);
 }

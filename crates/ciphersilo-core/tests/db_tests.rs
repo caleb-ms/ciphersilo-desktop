@@ -468,3 +468,170 @@ fn app_paths_resolve_valid_db_and_cache_paths() {
         .media_preview_cache_dir()
         .starts_with(&paths.cache_dir));
 }
+
+#[test]
+fn update_file_local_presence_preserves_lww_metadata() {
+    let store = SqliteVaultStore::open_in_memory().unwrap();
+    let mut record = sample_file(
+        "file-presence",
+        "44444444444444444444444444444444",
+        "hash-presence",
+        256,
+        false,
+    );
+    record.file.local_uri = None;
+    record.file.local_presence_state = LocalPresenceState::CloudOnly;
+    record.file.local_last_checked_at_epoch_ms = None;
+    record.file.updated_at_epoch_ms = 2_500;
+    record.modified_by_device_id = "device-android".to_owned();
+    store.upsert_file_record(&record).unwrap();
+
+    store
+        .update_file_local_presence(
+            "file-presence",
+            Some("/home/user/Downloads/CipherSilo/file-presence.jpg"),
+            LocalPresenceState::LocalAndBackedUp,
+            9_999,
+        )
+        .unwrap();
+
+    let after_save = store
+        .get_file_record_by_id("file-presence")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_save.file.local_uri.as_deref(),
+        Some("/home/user/Downloads/CipherSilo/file-presence.jpg")
+    );
+    assert_eq!(
+        after_save.file.local_presence_state,
+        LocalPresenceState::LocalAndBackedUp
+    );
+    assert_eq!(after_save.file.local_last_checked_at_epoch_ms, Some(9_999));
+    // LWW metadata must remain untouched.
+    assert_eq!(after_save.file.updated_at_epoch_ms, 2_500);
+    assert_eq!(after_save.modified_by_device_id, "device-android");
+
+    store
+        .update_file_local_presence("file-presence", None, LocalPresenceState::CloudOnly, 12_345)
+        .unwrap();
+    let after_downgrade = store
+        .get_file_record_by_id("file-presence")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_downgrade.file.local_uri, None);
+    assert_eq!(
+        after_downgrade.file.local_presence_state,
+        LocalPresenceState::CloudOnly
+    );
+    assert_eq!(
+        after_downgrade.file.local_last_checked_at_epoch_ms,
+        Some(12_345)
+    );
+    assert_eq!(after_downgrade.file.updated_at_epoch_ms, 2_500);
+    assert_eq!(after_downgrade.modified_by_device_id, "device-android");
+}
+
+#[test]
+fn search_active_folders_and_files_nested_case_insensitive_and_escaped() {
+    let store = SqliteVaultStore::open_in_memory().unwrap();
+
+    // Main root (must always be excluded from folder search even when matching).
+    store
+        .upsert_folder(&sample_folder("main-root", "Main Photos Root", true, false))
+        .unwrap();
+    // Nested folders
+    let mut top = sample_folder("f-top", "Vacation", false, false);
+    top.parent_id = Some("main-root".to_owned());
+    store.upsert_folder(&top).unwrap();
+
+    let mut nested = sample_folder("f-nested", "Summer_2026%Plan\\Notes", false, false);
+    nested.parent_id = Some("f-top".to_owned());
+    store.upsert_folder(&nested).unwrap();
+
+    let mut other = sample_folder("f-other", "SummerX2026Plan", false, false);
+    other.parent_id = Some("main-root".to_owned());
+    store.upsert_folder(&other).unwrap();
+
+    let mut deleted_folder = sample_folder("f-del", "MainDeleted", false, true);
+    deleted_folder.parent_id = Some("main-root".to_owned());
+    store.upsert_folder(&deleted_folder).unwrap();
+
+    // Files across nested folders
+    let mut f1 = sample_file(
+        "nested-match",
+        "55555555555555555555555555555555",
+        "hash-n1",
+        10,
+        false,
+    );
+    f1.file.folder_id = "f-nested".to_owned();
+    f1.file.display_name = "Report_100%\\Final.PDF".to_owned();
+    store.upsert_file_record(&f1).unwrap();
+
+    let mut f2 = sample_file(
+        "other-file",
+        "66666666666666666666666666666666",
+        "hash-n2",
+        20,
+        false,
+    );
+    f2.file.folder_id = "f-top".to_owned();
+    f2.file.display_name = "ReportX1000Final.pdf".to_owned();
+    store.upsert_file_record(&f2).unwrap();
+
+    let mut f3 = sample_file(
+        "deleted-file",
+        "77777777777777777777777777777777",
+        "hash-n3",
+        30,
+        true,
+    );
+    f3.file.folder_id = "f-nested".to_owned();
+    f3.file.display_name = "Report_100%\\Deleted.pdf".to_owned();
+    store.upsert_file_record(&f3).unwrap();
+
+    // Main root and deleted folders are excluded.
+    assert!(store.search_active_folders("main").unwrap().is_empty());
+
+    // Case-insensitive nested match.
+    let summer_folders = store.search_active_folders("summer").unwrap();
+    assert_eq!(summer_folders.len(), 2);
+
+    // Escaped LIKE metacharacters: _, %, \ match literally (not as wildcards).
+    let escaped_folders = store.search_active_folders("summer_2026%plan\\").unwrap();
+    assert_eq!(
+        escaped_folders
+            .iter()
+            .map(|f| f.folder_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f-nested"]
+    );
+
+    let pct_files = store.search_active_files("100%").unwrap();
+    assert_eq!(
+        pct_files
+            .iter()
+            .map(|f| f.file_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["nested-match"]
+    );
+
+    let under_files = store.search_active_files("report_").unwrap();
+    assert_eq!(
+        under_files
+            .iter()
+            .map(|f| f.file_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["nested-match"]
+    );
+
+    let slash_files = store.search_active_files("%\\final").unwrap();
+    assert_eq!(
+        slash_files
+            .iter()
+            .map(|f| f.file_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["nested-match"]
+    );
+}

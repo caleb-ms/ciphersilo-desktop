@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
+  CornerDownRight,
   Download,
   File,
   Film,
@@ -19,10 +20,14 @@ import {
   X,
 } from "lucide-react";
 import {
+  buildFolderTree,
   classifyMedia,
   errorMessage,
   formatBytes,
   formatDateTime,
+  formatPresenceState,
+  getFolderPath,
+  type FolderTreeEntry,
   type MediaFilter,
 } from "../lib/helpers";
 import {
@@ -42,6 +47,25 @@ interface VaultViewProps {
     kind?: "info" | "success" | "error",
     action?: { label: string; onClick: () => void },
   ) => void;
+}
+
+function presenceBadgeClass(tone: "saved" | "cloud" | "pending" | "conflict"): string {
+  switch (tone) {
+    case "saved":
+      return "badge-primary";
+    case "pending":
+      return "badge-secondary";
+    case "conflict":
+      return "badge-warning";
+    case "cloud":
+    default:
+      return "badge-neutral";
+  }
+}
+
+function PresenceBadge({ state }: { state: string }) {
+  const { label, tone } = formatPresenceState(state);
+  return <span className={`badge ${presenceBadgeClass(tone)}`}>{label}</span>;
 }
 
 function FileIcon({ mimeType, displayName, size = 28 }: { mimeType: string; displayName: string; size?: number }) {
@@ -90,6 +114,10 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<MediaFilter>("All");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const requestIdRef = useRef(0);
+
+  const trimmedSearch = search.trim();
+  const isSearching = trimmedSearch.length > 0;
 
   // Modals
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -102,15 +130,22 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
   const [deleteFolderTarget, setDeleteFolderTarget] = useState<VaultFolderDto | null>(null);
 
   const load = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
     try {
-      const data = await ipc.listVaultContents(currentFolderId);
+      const data = isSearching
+        ? await ipc.searchVault(trimmedSearch)
+        : await ipc.listVaultContents(currentFolderId);
+      if (reqId !== requestIdRef.current) return;
       setContents(data);
     } catch (err) {
+      if (reqId !== requestIdRef.current) return;
       onToast(errorMessage(err), "error");
     } finally {
-      setLoading(false);
+      if (reqId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [currentFolderId, onToast]);
+  }, [currentFolderId, isSearching, onToast, trimmedSearch]);
 
   useEffect(() => {
     void load();
@@ -141,22 +176,28 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
     return chain;
   }, [contents.allFolders, currentFolderId]);
 
-  const filteredFolders = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return contents.folders;
-    return contents.folders.filter((f) => f.name.toLowerCase().includes(q));
-  }, [contents.folders, search]);
+  const folderTree = useMemo(
+    () => buildFolderTree(contents.allFolders),
+    [contents.allFolders],
+  );
+
+  const filteredFolders = useMemo(() => contents.folders, [contents.folders]);
 
   const filteredFiles = useMemo(() => {
-    const q = search.trim().toLowerCase();
     return contents.files.filter((file) => {
       if (filter !== "All" && classifyMedia(file.mimeType, file.displayName) !== filter) {
         return false;
       }
-      if (q && !file.displayName.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [contents.files, filter, search]);
+  }, [contents.files, filter]);
+
+  const navigateToFolder = (folderId: string) => {
+    setCurrentFolderId(folderId);
+    if (isSearching) {
+      setSearch("");
+    }
+  };
 
   const handleUpload = async () => {
     const paths = await ipc.pickFiles();
@@ -180,6 +221,12 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
   const handleDownload = async (file: VaultFileDto) => {
     try {
       const res = await ipc.downloadFile(file.fileId);
+      await load();
+      setInfoTarget((prev) =>
+        prev && prev.fileId === file.fileId
+          ? { ...prev, localPresenceState: "LocalAndBackedUp" }
+          : prev,
+      );
       onToast(`Saved verified copy to ${res.destination}`, "success");
     } catch (err) {
       onToast(errorMessage(err), "error");
@@ -239,14 +286,14 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
     }
   };
 
-  const handleMoveFile = async (destination: VaultFolderDto) => {
+  const handleMoveFile = async (entry: FolderTreeEntry) => {
     if (!moveTarget) return;
     const file = moveTarget;
     setMoveTarget(null);
     try {
-      const result = await ipc.moveFile(file.fileId, destination.folderId);
+      const result = await ipc.moveFile(file.fileId, entry.folder.folderId);
       await load();
-      onToast(`Moved "${file.displayName}" to ${destination.name}`, "success", {
+      onToast(`Moved "${file.displayName}" to ${entry.fullPath}`, "success", {
         label: "Undo",
         onClick: () => {
           void ipc
@@ -291,7 +338,7 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                 <button
                   type="button"
                   className={`crumb ${idx === breadcrumbs.length - 1 ? "current" : ""}`}
-                  onClick={() => setCurrentFolderId(crumb.folderId)}
+                  onClick={() => navigateToFolder(crumb.folderId)}
                 >
                   {crumb.name}
                 </button>
@@ -325,14 +372,25 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
       {/* Toolbar: Search + Media Filter Chips + Grid/List toggle */}
       <div className="vault-toolbar">
         <div className="search-box">
-          <Search size={15} />
+          <Search size={15} className="search-icon" />
           <input
             className="input"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search folders and files..."
+            placeholder="Search all folders and files..."
             aria-label="Search vault"
           />
+          {search.length > 0 && (
+            <button
+              type="button"
+              className="search-clear-btn"
+              onClick={() => setSearch("")}
+              aria-label="Clear search"
+              title="Clear search"
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
 
         <div className="pill-row">
@@ -370,15 +428,35 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
         </div>
       </div>
 
+      {isSearching && (
+        <div className="search-banner">
+          <span>
+            Searching entire vault &middot;{" "}
+            <strong>{filteredFolders.length}</strong> folder(s),{" "}
+            <strong>{filteredFiles.length}</strong> file(s)
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setSearch("")}
+          >
+            <X size={13} />
+            Clear search
+          </button>
+        </div>
+      )}
+
       {loading ? (
         <div className="card empty-state">Loading encrypted index...</div>
       ) : filteredFolders.length === 0 && filteredFiles.length === 0 ? (
         <div className="card empty-state">
           <Folder size={30} />
           <p style={{ margin: 0 }}>
-            {search || filter !== "All"
-              ? "No items match your current filter."
-              : "This folder is empty. Upload files or create a subfolder."}
+            {isSearching
+              ? "No items across the vault match your search."
+              : filter !== "All"
+                ? "No items match your current filter."
+                : "This folder is empty. Upload files or create a subfolder."}
           </p>
         </div>
       ) : viewMode === "grid" ? (
@@ -389,19 +467,26 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                 <div key={folder.folderId} className="item-card">
                   <div
                     className="item-card-folder"
-                    onClick={() => setCurrentFolderId(folder.folderId)}
+                    onClick={() => navigateToFolder(folder.folderId)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        setCurrentFolderId(folder.folderId);
+                        navigateToFolder(folder.folderId);
                       }
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", minWidth: 0 }}>
                       <Folder size={19} style={{ color: "var(--primary)", flexShrink: 0 }} />
-                      <span className="item-title">{folder.name}</span>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="item-title">{folder.name}</div>
+                        {isSearching && (
+                          <div className="muted path-hint" title={getFolderPath(folder.parentId, contents.allFolders)}>
+                            {getFolderPath(folder.parentId, contents.allFolders)}
+                          </div>
+                        )}
+                      </div>
                     </div>
                     {!folder.isMainRoot && (
                       <div
@@ -446,11 +531,25 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                     <div className="item-title" title={file.displayName}>
                       {file.displayName}
                     </div>
+                    {isSearching && (
+                      <button
+                        type="button"
+                        className="path-badge"
+                        title={`Open ${getFolderPath(file.folderId, contents.allFolders)}`}
+                        onClick={() => navigateToFolder(file.folderId)}
+                      >
+                        <Folder size={11} />
+                        <span>{getFolderPath(file.folderId, contents.allFolders)}</span>
+                      </button>
+                    )}
                     <div className="item-meta">
                       <span className="tabular">{formatBytes(file.plainSizeBytes)}</span>
                       <span className="badge badge-neutral">
                         {classifyMedia(file.mimeType, file.displayName)}
                       </span>
+                    </div>
+                    <div className="item-meta">
+                      <PresenceBadge state={file.localPresenceState} />
                     </div>
                     <div className="item-actions">
                       <button
@@ -500,6 +599,7 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
               <tr>
                 <th>Name</th>
                 <th>Type</th>
+                <th>Status</th>
                 <th>Size</th>
                 <th>Updated</th>
                 <th style={{ textAlign: "right" }}>Actions</th>
@@ -509,17 +609,25 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
               {filteredFolders.map((folder) => (
                 <tr key={folder.folderId}>
                   <td>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      style={{ paddingLeft: 0 }}
-                      onClick={() => setCurrentFolderId(folder.folderId)}
-                    >
-                      <Folder size={16} style={{ color: "var(--primary)" }} />
-                      <span>{folder.name}</span>
-                    </button>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ paddingLeft: 0, justifyContent: "flex-start" }}
+                        onClick={() => navigateToFolder(folder.folderId)}
+                      >
+                        <Folder size={16} style={{ color: "var(--primary)" }} />
+                        <span>{folder.name}</span>
+                      </button>
+                      {isSearching && (
+                        <span className="muted path-hint" style={{ paddingLeft: "1.45rem" }}>
+                          {getFolderPath(folder.parentId, contents.allFolders)}
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="muted">Folder</td>
+                  <td className="muted">—</td>
                   <td className="muted">—</td>
                   <td className="muted tabular">{formatDateTime(folder.updatedAtEpochMs)}</td>
                   <td style={{ textAlign: "right" }}>
@@ -552,14 +660,31 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
               {filteredFiles.map((file) => (
                 <tr key={file.fileId}>
                   <td>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.55rem" }}>
-                      <span className="muted">
-                        <FileIcon mimeType={file.mimeType} displayName={file.displayName} size={16} />
-                      </span>
-                      <span style={{ fontWeight: 500 }}>{file.displayName}</span>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "0.55rem" }}>
+                        <span className="muted">
+                          <FileIcon mimeType={file.mimeType} displayName={file.displayName} size={16} />
+                        </span>
+                        <span style={{ fontWeight: 500 }}>{file.displayName}</span>
+                      </div>
+                      {isSearching && (
+                        <button
+                          type="button"
+                          className="path-badge"
+                          style={{ marginLeft: "1.55rem" }}
+                          title={`Open ${getFolderPath(file.folderId, contents.allFolders)}`}
+                          onClick={() => navigateToFolder(file.folderId)}
+                        >
+                          <Folder size={11} />
+                          <span>{getFolderPath(file.folderId, contents.allFolders)}</span>
+                        </button>
+                      )}
                     </div>
                   </td>
                   <td className="muted">{classifyMedia(file.mimeType, file.displayName)}</td>
+                  <td>
+                    <PresenceBadge state={file.localPresenceState} />
+                  </td>
                   <td className="tabular">{formatBytes(file.plainSizeBytes)}</td>
                   <td className="muted tabular">{formatDateTime(file.updatedAtEpochMs)}</td>
                   <td style={{ textAlign: "right" }}>
@@ -687,23 +812,39 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
               </button>
             </div>
             <div className="section-stack" style={{ gap: "0.4rem" }}>
-              {contents.allFolders
-                .filter((f) => f.folderId !== moveTarget.folderId)
-                .map((folder) => (
+              {folderTree.map((entry) => {
+                const isCurrent = entry.folder.folderId === moveTarget.folderId;
+                return (
                   <button
-                    key={folder.folderId}
+                    key={entry.folder.folderId}
                     type="button"
-                    className="row-card"
-                    style={{ cursor: "pointer", width: "100%", textAlign: "left" }}
-                    onClick={() => void handleMoveFile(folder)}
+                    className={`row-card folder-tree-row ${isCurrent ? "is-current" : ""}`}
+                    style={{
+                      paddingLeft: `calc(0.85rem + ${entry.depth * 1.15}rem)`,
+                    }}
+                    disabled={isCurrent}
+                    onClick={() => void handleMoveFile(entry)}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
-                      <Folder size={17} style={{ color: "var(--primary)" }} />
-                      <strong>{folder.name}</strong>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", minWidth: 0 }}>
+                      {entry.depth > 0 && (
+                        <CornerDownRight size={13} className="muted" style={{ flexShrink: 0 }} />
+                      )}
+                      <Folder size={17} style={{ color: "var(--primary)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600 }}>{entry.folder.name}</div>
+                        {entry.depth > 0 && (
+                          <div className="muted path-hint">{entry.fullPath}</div>
+                        )}
+                      </div>
                     </div>
-                    <ChevronRight size={15} className="muted" />
+                    {isCurrent ? (
+                      <span className="badge badge-neutral">Current</span>
+                    ) : (
+                      <ChevronRight size={15} className="muted" style={{ flexShrink: 0 }} />
+                    )}
                   </button>
-                ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -748,7 +889,7 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                 <div>
                   <dt className="muted" style={{ fontSize: "0.75rem" }}>Local Presence</dt>
                   <dd style={{ margin: "0.15rem 0 0" }}>
-                    <span className="badge badge-primary">{infoTarget.localPresenceState}</span>
+                    <PresenceBadge state={infoTarget.localPresenceState} />
                   </dd>
                 </div>
               </div>

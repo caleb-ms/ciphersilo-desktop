@@ -588,10 +588,61 @@ impl VaultService {
     }
 
     pub fn list_files(&self, folder_id: Option<&str>) -> Result<Vec<VaultFile>, CoreError> {
-        match folder_id {
-            Some(fid) => self.local_store.get_active_files(fid),
-            None => self.local_store.get_all_active_files(),
+        let mut files = match folder_id {
+            Some(fid) => self.local_store.get_active_files(fid)?,
+            None => self.local_store.get_all_active_files()?,
+        };
+        self.verify_local_presence(&mut files)?;
+        Ok(files)
+    }
+
+    /// Searches active non-root folders and active files across the entire local SQLite index.
+    ///
+    /// Returns empty vectors when `query` is blank after trimming.
+    pub fn search_vault(
+        &self,
+        query: &str,
+    ) -> Result<(Vec<VaultFolder>, Vec<VaultFile>), CoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
         }
+        let folders = self.local_store.search_active_folders(trimmed)?;
+        let mut files = self.local_store.search_active_files(trimmed)?;
+        self.verify_local_presence(&mut files)?;
+        Ok((folders, files))
+    }
+
+    /// Checks whether files marked `LocalAndBackedUp` still exist on disk with matching sizes.
+    ///
+    /// Missing or size-mismatched files are downgraded in-memory and in SQLite to `CloudOnly`
+    /// without emitting any journal mutation.
+    pub fn verify_local_presence(&self, files: &mut [VaultFile]) -> Result<(), CoreError> {
+        let now = (self.clock)();
+        for file in files {
+            if file.local_presence_state != LocalPresenceState::LocalAndBackedUp {
+                continue;
+            }
+            let exists_with_size = file
+                .local_uri
+                .as_deref()
+                .and_then(|p| fs::metadata(p).ok())
+                .is_some_and(|m| {
+                    m.is_file() && i64::try_from(m.len()).ok() == Some(file.plain_size_bytes)
+                });
+            if !exists_with_size {
+                file.local_uri = None;
+                file.local_presence_state = LocalPresenceState::CloudOnly;
+                file.local_last_checked_at_epoch_ms = Some(now);
+                self.local_store.update_file_local_presence(
+                    &file.file_id,
+                    None,
+                    LocalPresenceState::CloudOnly,
+                    now,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new vault folder (defaulting parent to [`MAIN_ROOT_FOLDER_ID`]) and flushes the journal.
@@ -997,6 +1048,15 @@ impl VaultService {
         } else {
             plain_guard.disarm();
         }
+
+        let now = (self.clock)();
+        let dest_str = destination.to_string_lossy().into_owned();
+        self.local_store.update_file_local_presence(
+            &file.file_id,
+            Some(&dest_str),
+            LocalPresenceState::LocalAndBackedUp,
+            now,
+        )?;
 
         Ok(DownloadOutcome {
             file_id: file.file_id,

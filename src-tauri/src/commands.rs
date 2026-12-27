@@ -21,7 +21,7 @@ use ciphersilo_core::storage::ProviderPresets;
 use ciphersilo_core::vault::{
     wipe_preview_cache, DesktopConfig, VaultService, MAIN_ROOT_FOLDER_ID,
 };
-use tauri::State;
+use tauri::{Emitter, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -672,6 +672,33 @@ pub async fn list_vault_contents(
 }
 
 #[tauri::command]
+pub async fn search_vault(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<VaultContentsDto, String> {
+    let service = {
+        let session = state.session.lock().await;
+        session
+            .unlocked_context(state.secret_store.clone())
+            .map_err(|err| sanitize_error(&err))?
+            .0
+    };
+
+    let (folders, files) = service
+        .search_vault(&query)
+        .map_err(|err| sanitize_error(&err))?;
+    let all_folders = service
+        .list_all_folders()
+        .map_err(|err| sanitize_error(&err))?;
+
+    Ok(VaultContentsDto {
+        folders: folders.into_iter().map(VaultFolderDto::from).collect(),
+        files: files.into_iter().map(VaultFileDto::from).collect(),
+        all_folders: all_folders.into_iter().map(VaultFolderDto::from).collect(),
+    })
+}
+
+#[tauri::command]
 pub async fn create_folder(
     state: State<'_, AppState>,
     parent_id: Option<String>,
@@ -809,6 +836,7 @@ pub async fn upload_files(
 
 #[tauri::command]
 pub async fn download_file(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     file_id: String,
 ) -> Result<DownloadResultDto, String> {
@@ -856,6 +884,7 @@ pub async fn download_file(
             task.bytes_transferred = i64::try_from(outcome.plain_size_bytes).unwrap_or(i64::MAX);
             task.status = TransferStatus::Completed;
             let _ = store.upsert_transfer_task(&task);
+            let _ = app.emit("ciphersilo://sync-updated", ());
             Ok(DownloadResultDto {
                 file_id: outcome.file_id,
                 display_name: outcome.display_name,
