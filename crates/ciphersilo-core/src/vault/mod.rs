@@ -3,6 +3,12 @@
 //! Coordinates cryptography, S3 storage, local SQLite indexing, journal sync, device profiles,
 //! and OS secret storage without any Tauri or UI dependencies.
 
+pub mod thumb_cache;
+
+pub use thumb_cache::{
+    ThumbCacheClearStats, ThumbCacheStats, ThumbnailDiskCache, DEFAULT_THUMB_CACHE_MAX_BYTES,
+};
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -337,6 +343,7 @@ pub struct VaultService {
     app_version: String,
     compaction_threshold: usize,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    thumb_cache: Option<Arc<ThumbnailDiskCache>>,
 }
 
 impl VaultService {
@@ -355,6 +362,7 @@ impl VaultService {
             app_version: app_version.into(),
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
             clock: Arc::new(|| Utc::now().timestamp_millis()),
+            thumb_cache: None,
         }
     }
 
@@ -365,6 +373,11 @@ impl VaultService {
 
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_thumb_cache(mut self, cache: Arc<ThumbnailDiskCache>) -> Self {
+        self.thumb_cache = Some(cache);
         self
     }
 
@@ -615,12 +628,9 @@ impl VaultService {
         Ok(summary)
     }
 
-    /// Runs a full pull -> flush -> optional snapshot compaction cycle and refreshes device profiles.
+    /// Runs a full pull -> flush -> optional snapshot compaction cycle without polling device profiles.
     pub async fn sync_now(&self, master_key: &MasterKey) -> Result<SyncCycleResult, CoreError> {
-        let engine = self.journal_engine();
-        let result = engine.sync_cycle(master_key).await?;
-        let _ = engine.pull_device_profiles(master_key).await?;
-        Ok(result)
+        self.journal_engine().sync_cycle(master_key).await
     }
 
     pub fn list_folders(&self, parent_id: Option<&str>) -> Result<Vec<VaultFolder>, CoreError> {
@@ -921,16 +931,20 @@ impl VaultService {
                     thumb_object_key(&blob_id),
                 ) {
                     let encrypted_len = i64::try_from(encrypted.len()).ok();
+                    let encrypted_bytes = Bytes::from(encrypted);
                     if self
                         .storage
                         .put_object(
                             &thumb_key,
                             "application/octet-stream",
-                            Bytes::from(encrypted),
+                            encrypted_bytes.clone(),
                         )
                         .await
                         .is_ok()
                     {
+                        if let Some(cache) = &self.thumb_cache {
+                            let _ = cache.put(&blob_id, &encrypted_bytes);
+                        }
                         has_thumbnail = true;
                         thumb_encrypted_size_bytes = encrypted_len;
                     }
@@ -1203,6 +1217,9 @@ impl VaultService {
                 Ok(()) | Err(CoreError::ObjectNotFound(_)) => {}
                 Err(err) => return Err(err),
             }
+            if let Some(cache) = &self.thumb_cache {
+                cache.remove(&blob_id);
+            }
         }
 
         Ok(())
@@ -1216,6 +1233,11 @@ impl VaultService {
         LocalReconciliationEngine::new(self.local_store.clone())
             .with_clock(self.clock.clone())
             .reconcile(scan_roots)
+    }
+
+    /// Returns cached connected device profiles from local SQLite (0 S3 operations).
+    pub fn list_cached_devices(&self) -> Result<Vec<DeviceProfile>, CoreError> {
+        self.local_store.get_device_profiles()
     }
 
     /// Pulls and returns all connected device profiles.
@@ -1252,6 +1274,26 @@ impl VaultService {
             return Ok(None);
         }
 
+        let file_dek = unwrap_file_dek(
+            master_key,
+            &file.file_id,
+            &file.blob_id,
+            &file.encrypted_dek_base64,
+        )?;
+
+        if let Some(cache) = &self.thumb_cache {
+            if let Some(cached_encrypted) = cache.get(&file.blob_id) {
+                match crypto_decrypt_thumbnail(&file.blob_id, &file_dek, &cached_encrypted) {
+                    Ok(plaintext) if is_valid_webp_bytes(&plaintext) => {
+                        return Ok(Some(plaintext.to_vec()));
+                    }
+                    _ => {
+                        cache.remove(&file.blob_id);
+                    }
+                }
+            }
+        }
+
         let thumb_key = thumb_object_key(&file.blob_id)?;
         let encrypted = match self.storage.get_object(&thumb_key).await {
             Ok(bytes) => bytes,
@@ -1259,17 +1301,15 @@ impl VaultService {
             Err(err) => return Err(err),
         };
 
-        let file_dek = unwrap_file_dek(
-            master_key,
-            &file.file_id,
-            &file.blob_id,
-            &file.encrypted_dek_base64,
-        )?;
         let plaintext = crypto_decrypt_thumbnail(&file.blob_id, &file_dek, &encrypted)?;
         if !is_valid_webp_bytes(&plaintext) {
             return Err(CoreError::IntegrityCheckFailed(format!(
                 "decrypted thumbnail for '{file_id}' is not valid WebP"
             )));
+        }
+
+        if let Some(cache) = &self.thumb_cache {
+            let _ = cache.put(&file.blob_id, &encrypted);
         }
 
         Ok(Some(plaintext.to_vec()))
@@ -1360,16 +1400,20 @@ impl VaultService {
                     thumb_object_key(&file.blob_id),
                 ) {
                     let encrypted_len = i64::try_from(encrypted.len()).ok();
+                    let encrypted_bytes = Bytes::from(encrypted);
                     if self
                         .storage
                         .put_object(
                             &thumb_key,
                             "application/octet-stream",
-                            Bytes::from(encrypted),
+                            encrypted_bytes.clone(),
                         )
                         .await
                         .is_ok()
                     {
+                        if let Some(cache) = &self.thumb_cache {
+                            let _ = cache.put(&file.blob_id, &encrypted_bytes);
+                        }
                         file.has_thumbnail = true;
                         file.thumb_encrypted_size_bytes = encrypted_len;
                         file.updated_at_epoch_ms = (self.clock)();

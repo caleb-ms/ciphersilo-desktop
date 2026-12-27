@@ -233,6 +233,17 @@ export interface ThumbnailBackfillProgressDto {
   cancelled: boolean;
 }
 
+export interface ThumbCacheStatsDto {
+  fileCount: number;
+  totalBytes: number;
+  maxBytes: number;
+}
+
+export interface ThumbCacheClearDto {
+  removedFiles: number;
+  freedBytes: number;
+}
+
 export const ipc = {
   appInfo: () => invoke<AppInfo>("app_info"),
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
@@ -316,8 +327,8 @@ export const ipc = {
   runLocalReconciliation: (directory: string) =>
     invoke<ReconciliationResultDto>("run_local_reconciliation", { directory }),
 
-  listConnectedDevices: () =>
-    invoke<DeviceProfileDto[]>("list_connected_devices"),
+  listConnectedDevices: (refresh = false) =>
+    invoke<DeviceProfileDto[]>("list_connected_devices", { refresh }),
   removeConnectedDevice: (deviceId: string) =>
     invoke<void>("remove_connected_device", { deviceId }),
   updateSettings: (settings: {
@@ -334,6 +345,10 @@ export const ipc = {
   generateMissingThumbnails: () =>
     invoke<ThumbnailBackfillProgressDto>("generate_missing_thumbnails"),
   cancelThumbnailBackfill: () => invoke<void>("cancel_thumbnail_backfill"),
+  getThumbnailCacheStats: () =>
+    invoke<ThumbCacheStatsDto>("get_thumbnail_cache_stats"),
+  clearThumbnailCache: () =>
+    invoke<ThumbCacheClearDto>("clear_thumbnail_cache"),
   getRedactedUsageReport: () => invoke<string>("get_redacted_usage_report"),
   saveRedactedUsageReport: (path: string) =>
     invoke<void>("save_redacted_usage_report", { path }),

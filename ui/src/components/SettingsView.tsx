@@ -34,6 +34,7 @@ import {
   type DeviceProfileDto,
   type PassphraseStrengthDto,
   type ThemeMode,
+  type ThumbCacheStatsDto,
   type ThumbnailBackfillProgressDto,
 } from "../lib/ipc";
 import { PasswordInput } from "./PasswordInput";
@@ -130,6 +131,9 @@ export function SettingsView({
   const [thumbBackfillCancelling, setThumbBackfillCancelling] = useState(false);
   const [thumbProgress, setThumbProgress] =
     useState<ThumbnailBackfillProgressDto | null>(null);
+  const [thumbCacheStats, setThumbCacheStats] =
+    useState<ThumbCacheStatsDto | null>(null);
+  const [clearingThumbCache, setClearingThumbCache] = useState(false);
   const [reportCopied, setReportCopied] = useState(false);
   const [reportBusy, setReportBusy] = useState(false);
   const thumbUnlistenRef = useRef<(() => void) | null>(null);
@@ -154,10 +158,10 @@ export function SettingsView({
     setStrength(null);
   };
 
-  const loadDevices = async () => {
+  const loadDevices = async (refresh = false) => {
     setLoadingDevices(true);
     try {
-      const list = await ipc.listConnectedDevices();
+      const list = await ipc.listConnectedDevices(refresh);
       setDevices(sortConnectedDevices(list, bootstrap.deviceId ?? ""));
     } catch (err) {
       onToast(errorMessage(err), "error");
@@ -166,8 +170,20 @@ export function SettingsView({
     }
   };
 
+  const loadThumbCacheStats = async () => {
+    try {
+      const stats = await ipc.getThumbnailCacheStats();
+      if (mountedRef.current) {
+        setThumbCacheStats(stats);
+      }
+    } catch {
+      // Ignore transient stats errors on initial mount.
+    }
+  };
+
   useEffect(() => {
-    void loadDevices();
+    void loadDevices(false);
+    void loadThumbCacheStats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bootstrap.deviceId]);
 
@@ -343,7 +359,24 @@ export function SettingsView({
       if (mountedRef.current) {
         setThumbBackfillRunning(false);
         setThumbBackfillCancelling(false);
+        void loadThumbCacheStats();
       }
+    }
+  };
+
+  const handleClearThumbnailCache = async () => {
+    setClearingThumbCache(true);
+    try {
+      const res = await ipc.clearThumbnailCache();
+      await loadThumbCacheStats();
+      onToast(
+        `Cleared ${res.removedFiles} cached thumbnail${res.removedFiles === 1 ? "" : "s"} (${formatBytes(res.freedBytes)} freed)`,
+        "success",
+      );
+    } catch (err) {
+      onToast(errorMessage(err), "error");
+    } finally {
+      setClearingThumbCache(false);
     }
   };
 
@@ -461,7 +494,7 @@ export function SettingsView({
             className="btn btn-secondary"
             onClick={() => {
               setDevicesModalOpen(true);
-              void loadDevices();
+              void loadDevices(false);
             }}
           >
             <Laptop size={15} />
@@ -734,6 +767,30 @@ export function SettingsView({
 
         <div className="setting-row">
           <div>
+            <strong>Clear thumbnail cache</strong>
+            <div className="muted tabular" style={{ fontSize: "0.8rem" }}>
+              {thumbCacheStats
+                ? `${thumbCacheStats.fileCount} file(s) · ${formatBytes(thumbCacheStats.totalBytes)}`
+                : "Encrypted local cache for fast Vault scrolling."}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => void handleClearThumbnailCache()}
+            disabled={clearingThumbCache}
+          >
+            {clearingThumbCache ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <Trash2 size={14} />
+            )}
+            Clear thumbnail cache
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div>
             <strong>Export Redacted Usage Report</strong>
             <div className="muted" style={{ fontSize: "0.8rem" }}>
               Contains version, OS, counts, and byte totals — zero keys, filenames,
@@ -880,13 +937,24 @@ export function SettingsView({
           <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Connected Devices</h3>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon"
-                onClick={() => setDevicesModalOpen(false)}
-              >
-                <X size={16} />
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void loadDevices(true)}
+                  disabled={loadingDevices}
+                >
+                  <RefreshCw size={14} className={loadingDevices ? "spin" : ""} />
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setDevicesModalOpen(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
 
             {loadingDevices ? (

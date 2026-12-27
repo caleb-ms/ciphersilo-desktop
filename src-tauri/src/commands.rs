@@ -31,8 +31,8 @@ use crate::dto::{
     BackupRuleDto, BootstrapState, ConnectRequest, DashboardSnapshotDto, DeviceProfileDto,
     DownloadResultDto, InitVaultResultDto, MoveFileResultDto, PassphraseStrengthDto,
     ProbeResultDto, ReconciliationResultDto, RuleBackupResultDto, SettingsDto, SyncCycleResultDto,
-    ThumbnailBackfillProgressDto, TransferTaskDto, UsageSummaryDto, VaultContentsDto, VaultFileDto,
-    VaultFolderDto,
+    ThumbCacheClearDto, ThumbCacheStatsDto, ThumbnailBackfillProgressDto, TransferTaskDto,
+    UsageSummaryDto, VaultContentsDto, VaultFileDto, VaultFolderDto,
 };
 use crate::notify::{format_sync_error_notification, send_notification_if_enabled};
 use crate::state::{build_storage_provider, config_path, credentials_key, staging_dir, AppState};
@@ -237,7 +237,7 @@ pub async fn try_auto_unlock(state: State<'_, AppState>) -> Result<bool, String>
             return Ok(false);
         };
         let service = session
-            .build_vault_service(state.secret_store.clone())
+            .build_vault_service(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?;
         (service, mk)
     };
@@ -248,7 +248,7 @@ pub async fn try_auto_unlock(state: State<'_, AppState>) -> Result<bool, String>
     if sync_ok {
         session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
     }
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     Ok(true)
 }
 
@@ -395,7 +395,7 @@ pub async fn init_vault(
     let (service, friendly_name) = {
         let session = state.session.lock().await;
         let service = session
-            .build_vault_service(state.secret_store.clone())
+            .build_vault_service(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?;
         let name = session
             .config
@@ -418,7 +418,7 @@ pub async fn init_vault(
     }
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
 
     Ok(InitVaultResultDto {
         vault_id: outcome.summary.vault_id,
@@ -442,7 +442,7 @@ pub async fn unlock_with_passphrase(
     let (service, friendly_name) = {
         let session = state.session.lock().await;
         let service = session
-            .build_vault_service(state.secret_store.clone())
+            .build_vault_service(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?;
         let name = session
             .config
@@ -470,7 +470,7 @@ pub async fn unlock_with_passphrase(
     }
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     Ok(build_bootstrap_state(
         &state,
         session.config.as_ref(),
@@ -498,7 +498,7 @@ pub async fn unlock_with_recovery(
     let (service, friendly_name) = {
         let session = state.session.lock().await;
         let service = session
-            .build_vault_service(state.secret_store.clone())
+            .build_vault_service(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?;
         let name = session
             .config
@@ -521,7 +521,7 @@ pub async fn unlock_with_recovery(
     }
     session.master_key = Some(outcome.master_key);
     session.last_sync_epoch_ms = Some(Utc::now().timestamp_millis());
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     Ok(build_bootstrap_state(
         &state,
         session.config.as_ref(),
@@ -559,6 +559,7 @@ pub async fn disconnect_bucket(state: State<'_, AppState>) -> Result<(), String>
     state.set_minimize_to_tray(true);
     state.set_notifications_enabled(true);
     state.set_sync_interval_hours(6);
+    state.set_sync_paused_flag(false);
     state.set_tray_pause_label(false);
 
     let cfg_path = config_path(&state.paths);
@@ -576,7 +577,7 @@ pub async fn get_dashboard_snapshot(
 ) -> Result<DashboardSnapshotDto, String> {
     let session = state.session.lock().await;
     let (service, _mk, store, config) = session
-        .unlocked_context(state.secret_store.clone())
+        .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
         .map_err(|err| sanitize_error(&err))?;
     let sync_paused = session.sync_paused;
     let last_sync_epoch_ms = session.last_sync_epoch_ms;
@@ -612,10 +613,11 @@ pub async fn sync_now(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SyncCycleResultDto, String> {
+    let _sync_guard = state.sync_lock.clone().lock_owned().await;
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -637,7 +639,8 @@ pub async fn sync_now(
 pub async fn set_sync_paused(state: State<'_, AppState>, paused: bool) -> Result<bool, String> {
     let mut session = state.session.lock().await;
     session.sync_paused = paused;
-    session.restart_watcher(state.watcher_notify.clone());
+    state.set_sync_paused_flag(paused);
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     drop(session);
     state.set_tray_pause_label(paused);
     Ok(paused)
@@ -675,7 +678,7 @@ pub async fn list_vault_contents(
     let service = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
             .0
     };
@@ -710,7 +713,7 @@ pub async fn search_vault(
     let service = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
             .0
     };
@@ -738,7 +741,7 @@ pub async fn create_folder(
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -758,7 +761,7 @@ pub async fn rename_folder(
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -774,7 +777,7 @@ pub async fn delete_folder(state: State<'_, AppState>, folder_id: String) -> Res
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -793,7 +796,7 @@ pub async fn upload_files(
     let (service, mk, store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -874,7 +877,7 @@ pub async fn download_file(
     let (service, mk, store, config) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -942,7 +945,7 @@ pub async fn move_file(
     let (service, mk, store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -969,7 +972,7 @@ pub async fn delete_file(state: State<'_, AppState>, file_id: String) -> Result<
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -987,22 +990,40 @@ pub async fn get_thumbnail_data_url(
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
-    let maybe_bytes = service
-        .decrypt_thumbnail(&mk, &file_id)
-        .await
-        .map_err(|err| sanitize_error(&err))?;
-    match maybe_bytes {
-        Some(bytes) if is_valid_webp(&bytes) => Ok(Some(format!(
+    let entry_lock = {
+        let mut map = state.thumb_in_flight.lock().await;
+        map.entry(file_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let in_flight_guard = entry_lock.lock().await;
+
+    let result = match service.decrypt_thumbnail(&mk, &file_id).await {
+        Ok(Some(bytes)) if is_valid_webp(&bytes) => Ok(Some(format!(
             "data:image/webp;base64,{}",
             BASE64_STANDARD.encode(&bytes)
         ))),
-        Some(_) => Err("Decrypted thumbnail failed WebP format validation.".to_owned()),
-        None => Ok(None),
+        Ok(Some(_)) => Err("Decrypted thumbnail failed WebP format validation.".to_owned()),
+        Ok(None) => Ok(None),
+        Err(err) => Err(sanitize_error(&err)),
+    };
+
+    drop(in_flight_guard);
+    {
+        let mut map = state.thumb_in_flight.lock().await;
+        if map
+            .get(&file_id)
+            .is_some_and(|arc| Arc::strong_count(arc) == 2)
+        {
+            map.remove(&file_id);
+        }
     }
+
+    result
 }
 
 #[tauri::command]
@@ -1063,7 +1084,7 @@ pub async fn add_backup_rule(
     store
         .upsert_backup_rule(&rule)
         .map_err(|err| sanitize_error(&err))?;
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     Ok(BackupRuleDto::from(rule))
 }
 
@@ -1088,7 +1109,7 @@ pub async fn toggle_backup_rule(
     store
         .upsert_backup_rule(&rule)
         .map_err(|err| sanitize_error(&err))?;
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     Ok(BackupRuleDto::from(rule))
 }
 
@@ -1102,7 +1123,7 @@ pub async fn delete_backup_rule(state: State<'_, AppState>, rule_id: String) -> 
     store
         .delete_backup_rule(&rule_id)
         .map_err(|err| sanitize_error(&err))?;
-    session.restart_watcher(state.watcher_notify.clone());
+    session.restart_watcher(&state.paths, state.watcher_notify.clone());
     Ok(())
 }
 
@@ -1114,7 +1135,7 @@ pub async fn run_backup_rules_now(
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -1140,7 +1161,7 @@ pub async fn run_local_reconciliation(
     let service = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
             .0
     };
@@ -1159,18 +1180,25 @@ pub async fn run_local_reconciliation(
 #[tauri::command]
 pub async fn list_connected_devices(
     state: State<'_, AppState>,
+    refresh: Option<bool>,
 ) -> Result<Vec<DeviceProfileDto>, String> {
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
-    let devices = service
-        .list_devices(&mk)
-        .await
-        .map_err(|err| sanitize_error(&err))?;
+    let devices = if refresh.unwrap_or(false) {
+        service
+            .list_devices(&mk)
+            .await
+            .map_err(|err| sanitize_error(&err))?
+    } else {
+        service
+            .list_cached_devices()
+            .map_err(|err| sanitize_error(&err))?
+    };
     Ok(devices.into_iter().map(DeviceProfileDto::from).collect())
 }
 
@@ -1182,7 +1210,7 @@ pub async fn remove_connected_device(
     let (service, _mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -1275,7 +1303,7 @@ pub async fn rotate_passphrase(
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -1318,7 +1346,7 @@ pub async fn generate_missing_thumbnails(
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
@@ -1348,11 +1376,25 @@ pub fn cancel_thumbnail_backfill(state: State<'_, AppState>) -> Result<(), Strin
 }
 
 #[tauri::command]
+pub fn get_thumbnail_cache_stats(state: State<'_, AppState>) -> Result<ThumbCacheStatsDto, String> {
+    Ok(ThumbCacheStatsDto::from(state.thumb_cache.stats()))
+}
+
+#[tauri::command]
+pub fn clear_thumbnail_cache(state: State<'_, AppState>) -> Result<ThumbCacheClearDto, String> {
+    state
+        .thumb_cache
+        .clear()
+        .map(ThumbCacheClearDto::from)
+        .map_err(|err| sanitize_error(&err))
+}
+
+#[tauri::command]
 pub async fn get_redacted_usage_report(state: State<'_, AppState>) -> Result<String, String> {
     let service = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
             .0
     };
@@ -1403,7 +1445,7 @@ pub async fn rebuild_local_index(state: State<'_, AppState>) -> Result<SyncCycle
     let (service, mk, _store, _cfg) = {
         let session = state.session.lock().await;
         session
-            .unlocked_context(state.secret_store.clone())
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
             .map_err(|err| sanitize_error(&err))?
     };
 
