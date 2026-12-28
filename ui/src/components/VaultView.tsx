@@ -3,6 +3,7 @@ import {
   ChevronRight,
   CornerDownRight,
   Download,
+  ExternalLink,
   File,
   Film,
   Folder,
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   buildFolderTree,
+  canPreviewInApp,
   classifyMedia,
   errorMessage,
   formatBytes,
@@ -36,6 +38,7 @@ import {
   type VaultFileDto,
   type VaultFolderDto,
 } from "../lib/ipc";
+import { MediaViewerModal } from "./MediaViewerModal";
 
 const MAIN_ROOT_FOLDER_ID = "main-root";
 const FILTER_CHIPS: MediaFilter[] = ["All", "Photos", "Videos", "Audio", "Files"];
@@ -173,6 +176,7 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
   const [renameValue, setRenameValue] = useState("");
   const [moveTarget, setMoveTarget] = useState<VaultFileDto | null>(null);
   const [infoTarget, setInfoTarget] = useState<VaultFileDto | null>(null);
+  const [viewerTarget, setViewerTarget] = useState<VaultFileDto | null>(null);
   const [deleteFileTarget, setDeleteFileTarget] = useState<VaultFileDto | null>(null);
   const [deleteFolderTarget, setDeleteFolderTarget] = useState<VaultFolderDto | null>(null);
 
@@ -239,6 +243,14 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
     });
   }, [contents.files, filter]);
 
+  const previewableImages = useMemo(
+    () =>
+      filteredFiles.filter(
+        (f) => canPreviewInApp(f.mimeType, f.displayName) === "image",
+      ),
+    [filteredFiles],
+  );
+
   const navigateToFolder = (folderId: string) => {
     setCurrentFolderId(folderId);
     if (isSearching) {
@@ -274,11 +286,33 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
           ? { ...prev, localPresenceState: "LocalAndBackedUp" }
           : prev,
       );
+      setViewerTarget((prev) =>
+        prev && prev.fileId === file.fileId
+          ? { ...prev, localPresenceState: "LocalAndBackedUp" }
+          : prev,
+      );
       onToast(`Saved verified copy to ${res.destination}`, "success");
     } catch (err) {
       onToast(errorMessage(err), "error");
     }
   };
+
+  const handleOpenWith = useCallback(
+    async (file: VaultFileDto) => {
+      onToast(
+        file.localPresenceState === "CloudOnly"
+          ? "Decrypting temporary preview — opens in your default app..."
+          : "Opening in your default app...",
+        "info",
+      );
+      try {
+        await ipc.openFileWithSystem(file.fileId);
+      } catch (err) {
+        onToast(errorMessage(err), "error");
+      }
+    },
+    [onToast],
+  );
 
   const handleCreateFolder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -339,6 +373,11 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
     setMoveTarget(null);
     try {
       const result = await ipc.moveFile(file.fileId, entry.folder.folderId);
+      setViewerTarget((prev) =>
+        prev && prev.fileId === file.fileId
+          ? { ...prev, folderId: entry.folder.folderId }
+          : prev,
+      );
       await load();
       onToast(`Moved "${file.displayName}" to ${entry.fullPath}`, "success", {
         label: "Undo",
@@ -346,6 +385,11 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
           void ipc
             .moveFile(file.fileId, result.previousFolderId)
             .then(() => {
+              setViewerTarget((prev) =>
+                prev && prev.fileId === file.fileId
+                  ? { ...prev, folderId: result.previousFolderId }
+                  : prev,
+              );
               void load();
               onToast(`Restored "${file.displayName}"`, "info");
             })
@@ -363,7 +407,10 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
     try {
       await ipc.deleteFile(deleteFileTarget.fileId);
       const name = deleteFileTarget.displayName;
+      const deletedId = deleteFileTarget.fileId;
       setDeleteFileTarget(null);
+      setViewerTarget((prev) => (prev && prev.fileId === deletedId ? null : prev));
+      setInfoTarget((prev) => (prev && prev.fileId === deletedId ? null : prev));
       await load();
       onToast(`Deleted "${name}"`, "info");
     } catch (err) {
@@ -569,15 +616,45 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
 
           {filteredFiles.length > 0 && (
             <div className="vault-grid">
-              {filteredFiles.map((file) => (
+              {filteredFiles.map((file) => {
+                const isPreviewable = canPreviewInApp(file.mimeType, file.displayName) !== null;
+                return (
                 <article key={file.fileId} className="item-card">
-                  <div className="item-thumb">
+                  <div
+                    className={`item-thumb ${isPreviewable ? "is-previewable" : ""}`}
+                    onClick={isPreviewable ? () => setViewerTarget(file) : undefined}
+                    role={isPreviewable ? "button" : undefined}
+                    tabIndex={isPreviewable ? 0 : undefined}
+                    aria-label={isPreviewable ? `Preview ${file.displayName}` : undefined}
+                    title={isPreviewable ? `Preview ${file.displayName}` : undefined}
+                    onKeyDown={
+                      isPreviewable
+                        ? (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setViewerTarget(file);
+                            }
+                          }
+                        : undefined
+                    }
+                  >
                     <LazyThumb file={file} cacheRef={thumbCacheRef} />
                   </div>
                   <div className="item-body">
-                    <div className="item-title" title={file.displayName}>
-                      {file.displayName}
-                    </div>
+                    {isPreviewable ? (
+                      <button
+                        type="button"
+                        className="item-title item-title-btn"
+                        title={`Preview ${file.displayName}`}
+                        onClick={() => setViewerTarget(file)}
+                      >
+                        {file.displayName}
+                      </button>
+                    ) : (
+                      <div className="item-title" title={file.displayName}>
+                        {file.displayName}
+                      </div>
+                    )}
                     {isSearching && (
                       <button
                         type="button"
@@ -599,6 +676,15 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                       <PresenceBadge state={file.localPresenceState} />
                     </div>
                     <div className="item-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        title="Open with..."
+                        aria-label="Open with system app"
+                        onClick={() => void handleOpenWith(file)}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
                       <button
                         type="button"
                         className="btn btn-ghost btn-icon"
@@ -635,7 +721,8 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                     </div>
                   </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
           )}
         </>
@@ -704,16 +791,39 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                   </td>
                 </tr>
               ))}
-              {filteredFiles.map((file) => (
+              {filteredFiles.map((file) => {
+                const isPreviewable = canPreviewInApp(file.mimeType, file.displayName) !== null;
+                return (
                 <tr key={file.fileId}>
                   <td>
                     <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: "0.55rem" }}>
-                        <span className="muted">
-                          <FileIcon mimeType={file.mimeType} displayName={file.displayName} size={16} />
-                        </span>
-                        <span style={{ fontWeight: 500 }}>{file.displayName}</span>
-                      </div>
+                      {isPreviewable ? (
+                        <div
+                          className="list-file-trigger"
+                          role="button"
+                          tabIndex={0}
+                          title={`Preview ${file.displayName}`}
+                          onClick={() => setViewerTarget(file)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setViewerTarget(file);
+                            }
+                          }}
+                        >
+                          <span className="muted">
+                            <FileIcon mimeType={file.mimeType} displayName={file.displayName} size={16} />
+                          </span>
+                          <span>{file.displayName}</span>
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.55rem" }}>
+                          <span className="muted">
+                            <FileIcon mimeType={file.mimeType} displayName={file.displayName} size={16} />
+                          </span>
+                          <span style={{ fontWeight: 500 }}>{file.displayName}</span>
+                        </div>
+                      )}
                       {isSearching && (
                         <button
                           type="button"
@@ -736,6 +846,15 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                   <td className="muted tabular">{formatDateTime(file.updatedAtEpochMs)}</td>
                   <td style={{ textAlign: "right" }}>
                     <div style={{ display: "inline-flex", gap: "0.2rem" }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        title="Open with..."
+                        aria-label="Open with system app"
+                        onClick={() => void handleOpenWith(file)}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
                       <button
                         type="button"
                         className="btn btn-ghost btn-icon"
@@ -771,7 +890,8 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -954,6 +1074,14 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
               </div>
             </dl>
             <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleOpenWith(infoTarget)}
+              >
+                <ExternalLink size={15} />
+                Open with...
+              </button>
               <button type="button" className="btn btn-primary" onClick={() => setInfoTarget(null)}>
                 Close
               </button>
@@ -1022,6 +1150,22 @@ export function VaultView({ syncVersion, onToast }: VaultViewProps) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* In-App Media Viewer Modal */}
+      {viewerTarget && (
+        <MediaViewerModal
+          file={viewerTarget}
+          imageList={previewableImages}
+          folderPath={getFolderPath(viewerTarget.folderId, contents.allFolders)}
+          onSelectFile={setViewerTarget}
+          onClose={() => setViewerTarget(null)}
+          onDownload={(f) => void handleDownload(f)}
+          onMove={setMoveTarget}
+          onInfo={setInfoTarget}
+          onOpenWith={(f) => void handleOpenWith(f)}
+          onDelete={setDeleteFileTarget}
+        />
       )}
     </div>
   );

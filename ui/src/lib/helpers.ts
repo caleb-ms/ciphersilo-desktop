@@ -1,6 +1,7 @@
 import type { DeviceProfileDto, ProviderPreset, VaultFolderDto } from "./ipc";
 
 export type MediaFilter = "All" | "Photos" | "Videos" | "Audio" | "Files";
+export type PreviewMediaKind = "image" | "video" | "audio";
 
 const PHOTO_EXTS = new Set([
   "jpg",
@@ -41,10 +42,128 @@ const AUDIO_EXTS = new Set([
   "wma",
 ]);
 
+const UNSAFE_PREVIEW_EXTS = new Set([
+  "svg",
+  "svgz",
+  "html",
+  "htm",
+  "xhtml",
+  "xml",
+  "pdf",
+  "doc",
+  "docx",
+  "ppt",
+  "pptx",
+  "xls",
+  "xlsx",
+  "js",
+  "mjs",
+  "cjs",
+  "css",
+]);
+
+const SAFE_PREVIEW_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+  "image/avif",
+  "image/tiff",
+]);
+
+const SAFE_PREVIEW_IMAGE_EXTS = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "gif",
+  "bmp",
+  "avif",
+  "tiff",
+  "tif",
+]);
+
+const SAFE_PREVIEW_VIDEO_EXTS = new Set(["mp4", "m4v", "webm", "mov", "ogv"]);
+
+const SAFE_PREVIEW_AUDIO_EXTS = new Set([
+  "mp3",
+  "wav",
+  "flac",
+  "ogg",
+  "oga",
+  "m4a",
+  "aac",
+  "opus",
+]);
+
+const MEDIA_SUBTYPE_RE = /^[a-z0-9\-+.]+$/;
+
+function normalizeMimeType(mimeType: string): string {
+  return (mimeType.split(";")[0] ?? "").trim().toLowerCase();
+}
+
 function getExtension(displayName: string): string {
   const idx = displayName.lastIndexOf(".");
   if (idx < 0 || idx === displayName.length - 1) return "";
   return displayName.slice(idx + 1).toLowerCase();
+}
+
+/**
+ * Classifies a vault file for safe in-app WebView playback matching backend `webview_media_kind`.
+ * Strictly rejects active/document types such as SVG, HTML, XHTML, PDF, and Office documents.
+ */
+export function canPreviewInApp(
+  mimeType: string,
+  displayName: string,
+): PreviewMediaKind | null {
+  const ext = getExtension(displayName);
+  if (ext && UNSAFE_PREVIEW_EXTS.has(ext)) {
+    return null;
+  }
+
+  const normalized = normalizeMimeType(mimeType);
+  if (SAFE_PREVIEW_IMAGE_MIMES.has(normalized)) {
+    return "image";
+  }
+  if (normalized.startsWith("video/")) {
+    const subtype = normalized.slice("video/".length);
+    return MEDIA_SUBTYPE_RE.test(subtype) ? "video" : null;
+  }
+  if (normalized.startsWith("audio/")) {
+    const subtype = normalized.slice("audio/".length);
+    return MEDIA_SUBTYPE_RE.test(subtype) ? "audio" : null;
+  }
+
+  if (
+    !normalized ||
+    normalized === "application/octet-stream" ||
+    normalized === "binary/octet-stream"
+  ) {
+    if (SAFE_PREVIEW_IMAGE_EXTS.has(ext)) return "image";
+    if (SAFE_PREVIEW_VIDEO_EXTS.has(ext)) return "video";
+    if (SAFE_PREVIEW_AUDIO_EXTS.has(ext)) return "audio";
+  }
+
+  return null;
+}
+
+/**
+ * Formats media playback duration as `M:SS` under 1 hour and `H:MM:SS` for 1 hour or longer.
+ * Returns `"0:00"` for invalid, negative, NaN, or infinite values.
+ */
+export function formatMediaDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const paddedSecs = String(secs).padStart(2, "0");
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${paddedSecs}`;
+  }
+  return `${minutes}:${paddedSecs}`;
 }
 
 /**

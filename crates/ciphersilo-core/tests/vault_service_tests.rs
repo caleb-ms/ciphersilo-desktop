@@ -25,7 +25,8 @@ use ciphersilo_core::models::{
 };
 use ciphersilo_core::storage::{ByteStream, StorageProvider};
 use ciphersilo_core::vault::{
-    wipe_preview_cache, DesktopConfig, RuleBackupSummary, VaultService, MAIN_ROOT_FOLDER_ID,
+    wipe_preview_cache, DesktopConfig, PreviewProgress, RuleBackupSummary, VaultService,
+    MAIN_ROOT_FOLDER_ID,
 };
 use futures_util::stream;
 use tempfile::TempDir;
@@ -39,6 +40,9 @@ struct MemoryStorageState {
     multipart_init_calls: Vec<String>,
     multipart_part_sizes: Vec<usize>,
     deleted_keys: Vec<String>,
+    get_object_calls: usize,
+    head_object_calls: usize,
+    list_object_calls: usize,
 }
 
 #[derive(Default)]
@@ -81,6 +85,22 @@ impl MemoryStorage {
     fn deleted_keys(&self) -> Vec<String> {
         self.state.lock().unwrap().deleted_keys.clone()
     }
+
+    fn read_op_counts(&self) -> (usize, usize, usize) {
+        let guard = self.state.lock().unwrap();
+        (
+            guard.get_object_calls,
+            guard.head_object_calls,
+            guard.list_object_calls,
+        )
+    }
+
+    fn reset_read_op_counts(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.get_object_calls = 0;
+        guard.head_object_calls = 0;
+        guard.list_object_calls = 0;
+    }
 }
 
 #[async_trait]
@@ -94,7 +114,8 @@ impl StorageProvider for MemoryStorage {
     }
 
     async fn head_object(&self, key: &str) -> Result<Option<ObjectMetadata>, CoreError> {
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        guard.head_object_calls += 1;
         Ok(guard.objects.get(key).map(|bytes| ObjectMetadata {
             key: key.to_owned(),
             content_length: bytes.len() as u64,
@@ -109,7 +130,8 @@ impl StorageProvider for MemoryStorage {
         max_keys: u32,
         continuation_token: Option<&str>,
     ) -> Result<ObjectListPage, CoreError> {
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        guard.list_object_calls += 1;
         let keys: Vec<ObjectMetadata> = guard
             .objects
             .iter()
@@ -139,7 +161,8 @@ impl StorageProvider for MemoryStorage {
     }
 
     async fn get_object(&self, key: &str) -> Result<Vec<u8>, CoreError> {
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        guard.get_object_calls += 1;
         guard
             .objects
             .get(key)
@@ -1378,4 +1401,239 @@ async fn rotate_passphrase_verified_checks_current_passphrase() {
         .await
         .unwrap();
     assert_eq!(unlocked.master_key.as_bytes(), init.master_key.as_bytes());
+}
+
+#[tokio::test]
+async fn prepare_file_preview_local_first_performs_zero_s3_ops() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let preview_dir = temp.path().join("preview");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-preview-local",
+    );
+
+    let init = service
+        .init_new_vault("preview-local-passphrase!", "Linux Preview", false)
+        .await
+        .unwrap();
+
+    let src = temp.path().join("local-song.mp3");
+    let payload = b"ID3-local-audio-bytes-for-preview".to_vec();
+    std::fs::write(&src, &payload).unwrap();
+    let uploaded = service
+        .upload_file(
+            &init.master_key,
+            &src,
+            MAIN_ROOT_FOLDER_ID,
+            Some("audio/mpeg"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    storage.reset_read_op_counts();
+    let events = Arc::new(Mutex::new(Vec::<PreviewProgress>::new()));
+    let events_cb = events.clone();
+
+    let prepared = service
+        .prepare_file_preview(
+            &init.master_key,
+            &uploaded.file_id,
+            &preview_dir,
+            &staging_dir,
+            Arc::new(AtomicBool::new(false)),
+            move |p| events_cb.lock().unwrap().push(p),
+        )
+        .await
+        .unwrap();
+
+    assert!(!prepared.is_ephemeral);
+    assert_eq!(prepared.path, src);
+    assert_eq!(prepared.plain_size_bytes, payload.len() as u64);
+    assert_eq!(storage.read_op_counts(), (0, 0, 0));
+    assert!(!preview_dir.exists());
+    let recorded = events.lock().unwrap();
+    assert_eq!(
+        recorded.last().copied(),
+        Some(PreviewProgress {
+            bytes_decrypted: payload.len() as u64,
+            total_bytes: payload.len() as u64,
+        })
+    );
+}
+
+#[tokio::test]
+async fn prepare_file_preview_cloud_only_writes_to_preview_dir_and_emits_progress() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let preview_dir = temp.path().join("preview");
+    let download_dir = temp.path().join("downloads");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-preview-cloud",
+    );
+
+    let init = service
+        .init_new_vault("preview-cloud-passphrase!", "Linux Preview", false)
+        .await
+        .unwrap();
+
+    let src = temp.path().join("clip.mp4");
+    let payload = deterministic_pattern(4 * 1024 * 1024 + 200_000);
+    std::fs::write(&src, &payload).unwrap();
+    let uploaded = service
+        .upload_file(
+            &init.master_key,
+            &src,
+            MAIN_ROOT_FOLDER_ID,
+            Some("video/mp4"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+
+    // Mark CloudOnly and remove source file.
+    std::fs::remove_file(&src).unwrap();
+    local_store
+        .update_file_local_presence(&uploaded.file_id, None, LocalPresenceState::CloudOnly, 100)
+        .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<PreviewProgress>::new()));
+    let events_cb = events.clone();
+
+    let prepared = service
+        .prepare_file_preview(
+            &init.master_key,
+            &uploaded.file_id,
+            &preview_dir,
+            &staging_dir,
+            Arc::new(AtomicBool::new(false)),
+            move |p| events_cb.lock().unwrap().push(p),
+        )
+        .await
+        .unwrap();
+
+    assert!(prepared.is_ephemeral);
+    assert!(prepared.path.starts_with(&preview_dir));
+    assert!(!download_dir.exists());
+    assert_eq!(
+        prepared.path.extension().and_then(|e| e.to_str()),
+        Some("mp4")
+    );
+    assert_eq!(std::fs::read(&prepared.path).unwrap(), payload);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&preview_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&prepared.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let recorded = events.lock().unwrap();
+    assert!(recorded.len() >= 2);
+    assert_eq!(
+        recorded.last().copied(),
+        Some(PreviewProgress {
+            bytes_decrypted: payload.len() as u64,
+            total_bytes: payload.len() as u64,
+        })
+    );
+
+    // Local presence state must stay CloudOnly.
+    let stored = local_store
+        .get_file_record_by_id(&uploaded.file_id)
+        .unwrap()
+        .unwrap()
+        .file;
+    assert_eq!(stored.local_presence_state, LocalPresenceState::CloudOnly);
+    assert_eq!(stored.local_uri, None);
+
+    // Zero .tmp files in staging_dir or preview_dir.
+    assert_eq!(std::fs::read_dir(&staging_dir).unwrap().count(), 0);
+    let preview_entries: Vec<_> = std::fs::read_dir(&preview_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(preview_entries, vec![prepared.path]);
+}
+
+#[tokio::test]
+async fn prepare_file_preview_cancelled_returns_cancelled_and_leaves_no_files() {
+    let temp = TempDir::new().unwrap();
+    let staging_dir = temp.path().join("staging");
+    let preview_dir = temp.path().join("preview");
+    let storage = Arc::new(MemoryStorage::default());
+    let local_store = Arc::new(SqliteVaultStore::open_in_memory().unwrap());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let service = make_service(
+        storage.clone(),
+        local_store.clone(),
+        secrets,
+        "linux-dev-preview-cancel",
+    );
+
+    let init = service
+        .init_new_vault("preview-cancel-passphrase!", "Linux Preview", false)
+        .await
+        .unwrap();
+
+    let src = temp.path().join("video.webm");
+    std::fs::write(&src, b"webm payload").unwrap();
+    let uploaded = service
+        .upload_file(
+            &init.master_key,
+            &src,
+            MAIN_ROOT_FOLDER_ID,
+            Some("video/webm"),
+            &staging_dir,
+        )
+        .await
+        .unwrap();
+    std::fs::remove_file(&src).unwrap();
+    local_store
+        .update_file_local_presence(&uploaded.file_id, None, LocalPresenceState::CloudOnly, 100)
+        .unwrap();
+
+    storage.reset_read_op_counts();
+    let err = service
+        .prepare_file_preview(
+            &init.master_key,
+            &uploaded.file_id,
+            &preview_dir,
+            &staging_dir,
+            Arc::new(AtomicBool::new(true)),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(err, CoreError::Cancelled);
+    assert_eq!(storage.read_op_counts(), (0, 0, 0));
+    assert!(!preview_dir.exists());
+    assert_eq!(std::fs::read_dir(&staging_dir).unwrap().count(), 0);
 }

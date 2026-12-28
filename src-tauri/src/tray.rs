@@ -6,7 +6,6 @@ use chrono::Utc;
 use ciphersilo_core::db::VaultLocalStore;
 use ciphersilo_core::keyring::{delete_master_key, master_key_secret_key};
 use ciphersilo_core::models::BackupSourceType;
-use ciphersilo_core::vault::wipe_preview_cache;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -108,7 +107,9 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                             }
                             session.clear_sensitive();
                         }
-                        let _ = wipe_preview_cache(&state.paths.media_preview_cache_dir());
+                        state
+                            .media_server
+                            .clear_all(&state.paths.media_preview_cache_dir());
                         let (title, body) = format_locked_notification();
                         send_notification_if_enabled(
                             &app_handle,

@@ -1,6 +1,7 @@
 //! Tauri v2 IPC commands wired strictly to `ciphersilo-core`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -18,9 +19,7 @@ use ciphersilo_core::models::{
     StorageCredentials, TransferDirection, TransferStatus, TransferTask, UsageTimeframe,
 };
 use ciphersilo_core::storage::ProviderPresets;
-use ciphersilo_core::vault::{
-    wipe_preview_cache, DesktopConfig, VaultService, MAIN_ROOT_FOLDER_ID,
-};
+use ciphersilo_core::vault::{DesktopConfig, VaultService, MAIN_ROOT_FOLDER_ID};
 use tauri::{Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
@@ -29,11 +28,13 @@ use zeroize::Zeroizing;
 use crate::dto::{
     dedupe_download_path, format_redacted_usage_report, is_valid_webp, sanitize_error, AppInfo,
     BackupRuleDto, BootstrapState, ConnectRequest, DashboardSnapshotDto, DeviceProfileDto,
-    DownloadResultDto, InitVaultResultDto, MoveFileResultDto, PassphraseStrengthDto,
-    ProbeResultDto, ReconciliationResultDto, RuleBackupResultDto, SettingsDto, SyncCycleResultDto,
+    DownloadResultDto, InitVaultResultDto, MoveFileResultDto, OpenWithResultDto,
+    PassphraseStrengthDto, PreparedMediaDto, PreviewProgressDto, ProbeResultDto,
+    ReconciliationResultDto, RuleBackupResultDto, SettingsDto, SyncCycleResultDto,
     ThumbCacheClearDto, ThumbCacheStatsDto, ThumbnailBackfillProgressDto, TransferTaskDto,
     UsageSummaryDto, VaultContentsDto, VaultFileDto, VaultFolderDto,
 };
+use crate::media_server::{resolve_safe_media_mime, webview_media_kind};
 use crate::notify::{format_sync_error_notification, send_notification_if_enabled};
 use crate::state::{build_storage_provider, config_path, credentials_key, staging_dir, AppState};
 
@@ -537,7 +538,11 @@ pub async fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
         let _ = delete_master_key(state.secret_store.as_ref(), &master_key_secret_key(vid));
     }
     session.clear_sensitive();
-    wipe_preview_cache(&state.paths.media_preview_cache_dir()).map_err(|err| sanitize_error(&err))
+    drop(session);
+    state
+        .media_server
+        .clear_all(&state.paths.media_preview_cache_dir());
+    Ok(())
 }
 
 #[tauri::command]
@@ -567,7 +572,10 @@ pub async fn disconnect_bucket(state: State<'_, AppState>) -> Result<(), String>
         std::fs::remove_file(&cfg_path)
             .map_err(|err| format!("Failed to remove configuration file: {err}"))?;
     }
-    wipe_preview_cache(&state.paths.media_preview_cache_dir()).map_err(|err| sanitize_error(&err))
+    state
+        .media_server
+        .clear_all(&state.paths.media_preview_cache_dir());
+    Ok(())
 }
 
 #[tauri::command]
@@ -1024,6 +1032,214 @@ pub async fn get_thumbnail_data_url(
     }
 
     result
+}
+
+struct PreviewCancelGuard<'a> {
+    state: &'a AppState,
+    file_id: String,
+    cancel: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl Drop for PreviewCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Ok(mut map) = self.state.preview_cancels.try_lock() {
+            if map
+                .get(&self.file_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+            {
+                map.remove(&self.file_id);
+            }
+        }
+    }
+}
+
+async fn finish_preview_cancel(mut guard: PreviewCancelGuard<'_>) {
+    guard.active = false;
+    let mut map = guard.state.preview_cancels.lock().await;
+    if map
+        .get(&guard.file_id)
+        .is_some_and(|existing| Arc::ptr_eq(existing, &guard.cancel))
+    {
+        map.remove(&guard.file_id);
+    }
+}
+
+#[tauri::command]
+pub async fn prepare_media_preview(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    file_id: String,
+) -> Result<PreparedMediaDto, String> {
+    let (service, mk, store, _cfg) = {
+        let session = state.session.lock().await;
+        session
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
+            .map_err(|err| sanitize_error(&err))?
+    };
+
+    let record = store
+        .get_file_record_by_id(&file_id)
+        .map_err(|err| sanitize_error(&err))?
+        .ok_or_else(|| "File not found in local vault index.".to_owned())?;
+    if record.file.is_deleted {
+        return Err("File not found in local vault index.".to_owned());
+    }
+
+    let kind =
+        webview_media_kind(&record.file.mime_type, &record.file.display_name).ok_or_else(|| {
+            "This file type cannot be previewed safely in-app. Use Open with... instead.".to_owned()
+        })?;
+    let resolved_mime = resolve_safe_media_mime(&record.file.mime_type, &record.file.display_name)
+        .ok_or_else(|| {
+            "This file type cannot be previewed safely in-app. Use Open with... instead.".to_owned()
+        })?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.preview_cancels.lock().await;
+        if let Some(prev) = map.insert(file_id.clone(), cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    let guard = PreviewCancelGuard {
+        state: &state,
+        file_id: file_id.clone(),
+        cancel: cancel.clone(),
+        active: true,
+    };
+
+    let preview_dir = state.paths.media_preview_cache_dir();
+    let stage = staging_dir(&state.paths);
+    let app_handle = app.clone();
+    let progress_file_id = file_id.clone();
+    let result = service
+        .prepare_file_preview(
+            &mk,
+            &file_id,
+            &preview_dir,
+            &stage,
+            cancel.clone(),
+            move |p| {
+                let _ = app_handle.emit(
+                    "ciphersilo://preview-progress",
+                    PreviewProgressDto {
+                        file_id: progress_file_id.clone(),
+                        bytes_decrypted: p.bytes_decrypted,
+                        total_bytes: p.total_bytes,
+                    },
+                );
+            },
+        )
+        .await;
+
+    finish_preview_cancel(guard).await;
+
+    let prepared = result.map_err(|err| sanitize_error(&err))?;
+    let (preview_id, url) = state.media_server.register(
+        prepared.path,
+        &resolved_mime,
+        prepared.is_ephemeral,
+        preview_dir,
+    )?;
+
+    Ok(PreparedMediaDto {
+        preview_id,
+        file_id: prepared.file_id,
+        display_name: prepared.display_name,
+        mime_type: resolved_mime,
+        kind: kind.to_owned(),
+        url,
+        plain_size_bytes: prepared.plain_size_bytes,
+        is_ephemeral: prepared.is_ephemeral,
+    })
+}
+
+#[tauri::command]
+pub async fn cancel_media_preview(
+    state: State<'_, AppState>,
+    file_id: String,
+) -> Result<(), String> {
+    let map = state.preview_cancels.lock().await;
+    if let Some(cancel) = map.get(&file_id) {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_media_preview(state: State<'_, AppState>, preview_id: String) -> Result<(), String> {
+    state.media_server.unregister_and_cleanup(&preview_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_file_with_system(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    file_id: String,
+) -> Result<OpenWithResultDto, String> {
+    let (service, mk, _store, _cfg) = {
+        let session = state.session.lock().await;
+        session
+            .unlocked_context(state.secret_store.clone(), state.thumb_cache.clone())
+            .map_err(|err| sanitize_error(&err))?
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.preview_cancels.lock().await;
+        if let Some(prev) = map.insert(file_id.clone(), cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    let guard = PreviewCancelGuard {
+        state: &state,
+        file_id: file_id.clone(),
+        cancel: cancel.clone(),
+        active: true,
+    };
+
+    let preview_dir = state.paths.media_preview_cache_dir();
+    let stage = staging_dir(&state.paths);
+    let app_handle = app.clone();
+    let progress_file_id = file_id.clone();
+    let result = service
+        .prepare_file_preview(
+            &mk,
+            &file_id,
+            &preview_dir,
+            &stage,
+            cancel.clone(),
+            move |p| {
+                let _ = app_handle.emit(
+                    "ciphersilo://preview-progress",
+                    PreviewProgressDto {
+                        file_id: progress_file_id.clone(),
+                        bytes_decrypted: p.bytes_decrypted,
+                        total_bytes: p.total_bytes,
+                    },
+                );
+            },
+        )
+        .await;
+
+    finish_preview_cancel(guard).await;
+
+    let prepared = result.map_err(|err| sanitize_error(&err))?;
+    let path_str = prepared.path.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(path_str, None::<&str>)
+        .map_err(|err| format!("Failed to open file with system application: {err}"))?;
+
+    Ok(OpenWithResultDto {
+        file_id: prepared.file_id,
+        is_ephemeral: prepared.is_ephemeral,
+    })
 }
 
 #[tauri::command]
