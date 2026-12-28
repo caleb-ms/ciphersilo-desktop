@@ -367,6 +367,34 @@ pub struct DownloadResultDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreparedMediaDto {
+    pub preview_id: String,
+    pub file_id: String,
+    pub display_name: String,
+    pub mime_type: String,
+    pub kind: String,
+    pub url: String,
+    pub plain_size_bytes: u64,
+    pub is_ephemeral: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewProgressDto {
+    pub file_id: String,
+    pub bytes_decrypted: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithResultDto {
+    pub file_id: String,
+    pub is_ephemeral: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupRuleDto {
     pub rule_id: String,
     pub source_type: String,
@@ -675,6 +703,7 @@ pub fn sanitize_error(err: &CoreError) -> String {
         CoreError::IntegrityCheckFailed(_) => {
             "File integrity verification failed. Refusing to save unverified data.".to_owned()
         }
+        CoreError::Cancelled => "Preview cancelled.".to_owned(),
         CoreError::Keyring(_) => {
             "Unable to access the OS keyring. Unlock manually or check Secret Service availability."
                 .to_owned()

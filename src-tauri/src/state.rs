@@ -20,6 +20,8 @@ use ciphersilo_core::vault::{
 use tauri::menu::MenuItem;
 use tokio::sync::{Mutex, Notify};
 
+use crate::media_server::MediaPreviewServer;
+
 /// Returns the keyring key used to store S3 credentials for `config`, matching `ciphersilo-cli`.
 pub fn credentials_key(config: &DesktopConfig) -> String {
     credentials_secret_key(&format!("{}:{}", config.endpoint_url, config.bucket_name))
@@ -197,17 +199,24 @@ pub struct AppState {
     pub schedule_notify: Arc<Notify>,
     thumb_backfill_running: AtomicBool,
     thumb_backfill_cancel: Arc<AtomicBool>,
+    pub media_server: Arc<MediaPreviewServer>,
+    media_listener: std::sync::Mutex<Option<std::net::TcpListener>>,
+    pub preview_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pause_menu_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 impl AppState {
     /// Initializes XDG paths, opens existing `config.json` and SQLite index if present,
+    /// wipes any stale preview cache, binds the loopback media preview server,
     /// and prepares the OS keyring store without requiring an active unlock.
     pub fn initialize() -> Result<Self, CoreError> {
         let paths = AppPaths::discover()?;
         let _ = std::fs::create_dir_all(&paths.data_dir);
         let _ = std::fs::create_dir_all(&paths.config_dir);
         let _ = std::fs::create_dir_all(&paths.cache_dir);
+        let _ = wipe_preview_cache(&paths.media_preview_cache_dir());
+
+        let (media_server, media_listener) = MediaPreviewServer::bind()?;
 
         let thumb_cache = Arc::new(ThumbnailDiskCache::new(
             paths.thumb_cache_dir(),
@@ -259,8 +268,19 @@ impl AppState {
             schedule_notify: Arc::new(Notify::new()),
             thumb_backfill_running: AtomicBool::new(false),
             thumb_backfill_cancel: Arc::new(AtomicBool::new(false)),
+            media_server,
+            media_listener: std::sync::Mutex::new(Some(media_listener)),
+            preview_cancels: Mutex::new(HashMap::new()),
             pause_menu_item: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Takes the bound loopback media preview listener once during Tauri setup.
+    pub fn take_media_listener(&self) -> Option<std::net::TcpListener> {
+        self.media_listener
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     pub fn is_sync_paused(&self) -> bool {
@@ -350,7 +370,8 @@ impl AppState {
         if let Ok(mut session) = self.session.try_lock() {
             session.clear_sensitive();
         }
-        let _ = wipe_preview_cache(&self.paths.media_preview_cache_dir());
+        self.media_server
+            .clear_all(&self.paths.media_preview_cache_dir());
     }
 }
 
@@ -371,6 +392,7 @@ mod tests {
             paths.thumb_cache_dir(),
             DEFAULT_THUMB_CACHE_MAX_BYTES,
         ));
+        let (media_server, media_listener) = MediaPreviewServer::bind().unwrap();
         AppState {
             paths,
             secret_store: Arc::new(InMemorySecretStore::new()),
@@ -387,6 +409,9 @@ mod tests {
             schedule_notify: Arc::new(Notify::new()),
             thumb_backfill_running: AtomicBool::new(false),
             thumb_backfill_cancel: Arc::new(AtomicBool::new(false)),
+            media_server,
+            media_listener: std::sync::Mutex::new(Some(media_listener)),
+            preview_cancels: Mutex::new(HashMap::new()),
             pause_menu_item: std::sync::Mutex::new(None),
         }
     }

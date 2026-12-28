@@ -130,4 +130,7 @@ pub enum CoreError {
 
     #[error("integrity check failed: {0}")]
     IntegrityCheckFailed(String),
+
+    #[error("operation cancelled")]
+    Cancelled,
 }

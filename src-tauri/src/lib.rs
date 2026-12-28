@@ -1,5 +1,6 @@
 mod commands;
 mod dto;
+mod media_server;
 mod notify;
 mod state;
 mod tray;
@@ -21,6 +22,10 @@ pub fn run() {
                 (app.get_webview_window("main"), app.default_window_icon())
             {
                 let _ = window.set_icon(icon.clone());
+            }
+            if let Some(listener) = app.state::<AppState>().take_media_listener() {
+                let media_server = app.state::<AppState>().media_server.clone();
+                tauri::async_runtime::spawn(media_server.serve(listener));
             }
             tray::setup_tray(app)?;
             tray::spawn_background_sync_loop(app.handle().clone());
@@ -67,6 +72,10 @@ pub fn run() {
             commands::move_file,
             commands::delete_file,
             commands::get_thumbnail_data_url,
+            commands::prepare_media_preview,
+            commands::cancel_media_preview,
+            commands::close_media_preview,
+            commands::open_file_with_system,
             commands::list_backup_rules,
             commands::add_backup_rule,
             commands::toggle_backup_rule,

@@ -258,6 +258,24 @@ pub struct DownloadOutcome {
     pub blake3_hash_hex: String,
 }
 
+/// Prepared local or ephemeral decrypted file ready for preview or external open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPreview {
+    pub file_id: String,
+    pub display_name: String,
+    pub mime_type: String,
+    pub path: PathBuf,
+    pub plain_size_bytes: u64,
+    pub is_ephemeral: bool,
+}
+
+/// Decryption progress snapshot emitted while preparing a cloud-only preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewProgress {
+    pub bytes_decrypted: u64,
+    pub total_bytes: u64,
+}
+
 /// Summary returned after scanning and syncing enabled filesystem backup rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RuleBackupSummary {
@@ -1157,6 +1175,231 @@ impl VaultService {
         })
     }
 
+    /// Prepares a file for in-app preview or external open.
+    ///
+    /// Local-first: if the file is `LocalAndBackedUp` and exists with the exact expected size,
+    /// returns the existing path with `is_ephemeral = false` and performs zero S3 operations.
+    /// Otherwise downloads and decrypts strictly inside `preview_dir`, verifies exact size and
+    /// `BLAKE3-256`, never writes to `download_dir`, and never modifies `local_presence_state`.
+    pub async fn prepare_file_preview<F>(
+        &self,
+        master_key: &MasterKey,
+        file_id: &str,
+        preview_dir: &Path,
+        staging_dir: &Path,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<PreparedPreview, CoreError>
+    where
+        F: FnMut(PreviewProgress) + Send + 'static,
+    {
+        let record = self
+            .local_store
+            .get_file_record_by_id(file_id)?
+            .ok_or_else(|| CoreError::ObjectNotFound(file_id.to_owned()))?;
+        if record.file.is_deleted {
+            return Err(CoreError::ObjectNotFound(file_id.to_owned()));
+        }
+
+        let file = record.file;
+        let expected_plain_size = u64::try_from(file.plain_size_bytes).map_err(|_| {
+            CoreError::IntegrityCheckFailed("negative plain_size_bytes in metadata".to_owned())
+        })?;
+
+        if file.local_presence_state == LocalPresenceState::LocalAndBackedUp {
+            let valid_local = file.local_uri.as_deref().and_then(|uri| {
+                let path = PathBuf::from(uri);
+                let meta = fs::metadata(&path).ok()?;
+                (meta.is_file() && meta.len() == expected_plain_size).then_some(path)
+            });
+            if let Some(local_path) = valid_local {
+                on_progress(PreviewProgress {
+                    bytes_decrypted: expected_plain_size,
+                    total_bytes: expected_plain_size,
+                });
+                return Ok(PreparedPreview {
+                    file_id: file.file_id,
+                    display_name: file.display_name,
+                    mime_type: file.mime_type,
+                    path: local_path,
+                    plain_size_bytes: expected_plain_size,
+                    is_ephemeral: false,
+                });
+            }
+            self.local_store.update_file_local_presence(
+                &file.file_id,
+                None,
+                LocalPresenceState::CloudOnly,
+                (self.clock)(),
+            )?;
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+
+        let file_dek = unwrap_file_dek(
+            master_key,
+            &file.file_id,
+            &file.blob_id,
+            &file.encrypted_dek_base64,
+        )?;
+
+        ensure_private_dir(preview_dir)?;
+        fs::create_dir_all(staging_dir).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to create staging directory '{}': {err}",
+                staging_dir.display()
+            ))
+        })?;
+
+        let preview_name = match safe_preview_extension(&file.display_name, &file.mime_type) {
+            Some(ext) => format!("preview-{}.{ext}", Uuid::new_v4()),
+            None => format!("preview-{}", Uuid::new_v4()),
+        };
+        let preview_path = preview_dir.join(preview_name);
+        let enc_tmp_path = staging_dir.join(format!("preview-enc-{}.tmp", Uuid::new_v4()));
+        let plain_tmp_path = preview_dir.join(format!("preview-plain-{}.tmp", Uuid::new_v4()));
+        let _enc_guard = TempFileGuard::new(enc_tmp_path.clone());
+        let plain_guard = TempFileGuard::new(plain_tmp_path.clone());
+
+        let object_key = blob_object_key(&file.blob_id)?;
+        let mut stream = self.storage.get_object_stream(&object_key).await?;
+        {
+            let mut enc_file = tokio::fs::File::create(&enc_tmp_path)
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create encrypted preview staging file '{}': {err}",
+                        enc_tmp_path.display()
+                    ))
+                })?;
+            while let Some(chunk_result) = stream.next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CoreError::Cancelled);
+                }
+                let chunk = chunk_result?;
+                tokio::io::AsyncWriteExt::write_all(&mut enc_file, &chunk)
+                    .await
+                    .map_err(|err| {
+                        CoreError::Io(format!(
+                            "failed to write encrypted preview staging file: {err}"
+                        ))
+                    })?;
+            }
+            tokio::io::AsyncWriteExt::flush(&mut enc_file)
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to flush encrypted preview staging file: {err}"
+                    ))
+                })?;
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+
+        let enc_path_dec = enc_tmp_path.clone();
+        let plain_path_dec = plain_tmp_path.clone();
+        let blob_id_dec = file.blob_id.clone();
+        let cancel_dec = cancel.clone();
+
+        let (plain_size_bytes, computed_hash_hex) = tokio::task::spawn_blocking(move || {
+            let mut enc_file = File::open(&enc_path_dec).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to open encrypted preview staging file '{}': {err}",
+                    enc_path_dec.display()
+                ))
+            })?;
+            let plain_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&plain_path_dec)
+                .map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create ephemeral preview file '{}': {err}",
+                        plain_path_dec.display()
+                    ))
+                })?;
+            set_private_file_permissions(&plain_path_dec)?;
+
+            let mut writer = ProgressHashingWriter::new(
+                plain_file,
+                cancel_dec.clone(),
+                expected_plain_size,
+                on_progress,
+            );
+            let written =
+                match decrypt_blob_stream(&blob_id_dec, &file_dek, &mut enc_file, &mut writer) {
+                    Ok(n) => n,
+                    Err(_) if cancel_dec.load(Ordering::Relaxed) => {
+                        return Err(CoreError::Cancelled);
+                    }
+                    Err(err) => return Err(err),
+                };
+            let hash_hex = writer.finish()?;
+            Ok::<_, CoreError>((written, hash_hex))
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("preview decryption task failed: {err}")))??;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+        if plain_size_bytes != expected_plain_size {
+            return Err(CoreError::IntegrityCheckFailed(format!(
+                "size mismatch for '{}': expected {expected_plain_size} bytes, got {plain_size_bytes} bytes",
+                file.file_id
+            )));
+        }
+        if !computed_hash_hex.eq_ignore_ascii_case(&file.content_hash_hex) {
+            return Err(CoreError::IntegrityCheckFailed(format!(
+                "BLAKE3-256 mismatch for '{}': expected {}, got {computed_hash_hex}",
+                file.file_id, file.content_hash_hex
+            )));
+        }
+
+        if fs::rename(&plain_tmp_path, &preview_path).is_err() {
+            let dest_parent = preview_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(preview_dir);
+            let dest_tmp = dest_parent.join(format!(".ciphersilo-preview-{}.tmp", Uuid::new_v4()));
+            let dest_tmp_guard = TempFileGuard::new(dest_tmp.clone());
+            fs::copy(&plain_tmp_path, &dest_tmp).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to copy verified preview file to '{}': {err}",
+                    dest_tmp.display()
+                ))
+            })?;
+            set_private_file_permissions(&dest_tmp)?;
+            if let Ok(f) = File::open(&dest_tmp) {
+                let _ = f.sync_all();
+            }
+            fs::rename(&dest_tmp, &preview_path).map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to move verified preview file into '{}': {err}",
+                    preview_path.display()
+                ))
+            })?;
+            dest_tmp_guard.disarm();
+        } else {
+            plain_guard.disarm();
+        }
+
+        set_private_file_permissions(&preview_path)?;
+
+        Ok(PreparedPreview {
+            file_id: file.file_id,
+            display_name: file.display_name,
+            mime_type: file.mime_type,
+            path: preview_path,
+            plain_size_bytes,
+            is_ephemeral: true,
+        })
+    }
+
     /// Moves an active vault file into `target_folder_id` and flushes the journal.
     pub async fn move_file(
         &self,
@@ -1619,6 +1862,164 @@ impl<W: Write> Write for HashingWriter<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+const PREVIEW_PROGRESS_INTERVAL_BYTES: u64 = 131_072;
+
+struct ProgressHashingWriter<W: Write, F: FnMut(PreviewProgress)> {
+    inner: W,
+    hasher: Hasher,
+    cancel: Arc<AtomicBool>,
+    bytes_written: u64,
+    total_bytes: u64,
+    last_reported: u64,
+    on_progress: F,
+}
+
+impl<W: Write, F: FnMut(PreviewProgress)> ProgressHashingWriter<W, F> {
+    fn new(inner: W, cancel: Arc<AtomicBool>, total_bytes: u64, on_progress: F) -> Self {
+        Self {
+            inner,
+            hasher: Hasher::new(),
+            cancel,
+            bytes_written: 0,
+            total_bytes,
+            last_reported: 0,
+            on_progress,
+        }
+    }
+
+    fn finish(mut self) -> Result<String, CoreError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+        self.inner
+            .flush()
+            .map_err(|err| CoreError::Io(format!("failed to flush decrypted preview: {err}")))?;
+        if self.bytes_written != self.last_reported || self.total_bytes == 0 {
+            (self.on_progress)(PreviewProgress {
+                bytes_decrypted: self.bytes_written,
+                total_bytes: self.total_bytes,
+            });
+            self.last_reported = self.bytes_written;
+        }
+        Ok(self.hasher.finalize().to_hex().to_string())
+    }
+}
+
+impl<W: Write, F: FnMut(PreviewProgress)> Write for ProgressHashingWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "preview cancelled",
+            ));
+        }
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        if self.bytes_written.saturating_sub(self.last_reported) >= PREVIEW_PROGRESS_INTERVAL_BYTES
+        {
+            (self.on_progress)(PreviewProgress {
+                bytes_decrypted: self.bytes_written,
+                total_bytes: self.total_bytes,
+            });
+            self.last_reported = self.bytes_written;
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed to create preview directory '{}': {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(path, perms).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to set private permissions on preview directory '{}': {err}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn set_private_file_permissions(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(path, perms).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to set private permissions on preview file '{}': {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn safe_preview_extension(display_name: &str, mime_type: &str) -> Option<String> {
+    if let Some(ext) = Path::new(display_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        if !ext.is_empty() && ext.len() <= 10 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Some(ext);
+        }
+    }
+
+    let normalized_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let fallback = match normalized_mime.as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" => Some("bmp"),
+        "image/avif" => Some("avif"),
+        "image/tiff" => Some("tiff"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" => Some("mkv"),
+        "video/x-msvideo" => Some("avi"),
+        "video/ogg" => Some("ogv"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/flac" => Some("flac"),
+        "audio/ogg" => Some("ogg"),
+        "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+        "audio/aac" => Some("aac"),
+        "audio/opus" => Some("opus"),
+        "application/pdf" => Some("pdf"),
+        "text/plain" => Some("txt"),
+        "application/json" => Some("json"),
+        _ => None,
+    };
+    fallback.map(str::to_owned)
 }
 
 fn is_valid_webp_bytes(bytes: &[u8]) -> bool {
