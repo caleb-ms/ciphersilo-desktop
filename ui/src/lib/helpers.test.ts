@@ -5,11 +5,13 @@ import {
   buildAwsS3Endpoint,
   buildCloudflareR2Endpoint,
   buildFolderTree,
+  canPreviewInApp,
   classifyMedia,
   defaultLocalFolderPlaceholder,
   deriveBackblazeRegion,
   formatBytes,
   formatCompactRelativeActivity,
+  formatMediaDuration,
   formatNextScheduledSync,
   formatPresenceState,
   formatProviderName,
@@ -354,5 +356,90 @@ describe("formatNextScheduledSync", () => {
     expect(
       formatNextScheduledSync(now - 4.5 * 3_600_000, 6, now),
     ).toBe("~1h 30m");
+  });
+});
+
+describe("canPreviewInApp", () => {
+  it("allows safe raster images, video/*, and audio/* MIME types", () => {
+    expect(canPreviewInApp("image/jpeg", "photo.jpg")).toBe("image");
+    expect(canPreviewInApp("image/jpg", "photo.jpeg")).toBe("image");
+    expect(canPreviewInApp("image/png; charset=utf-8", "shot.png")).toBe("image");
+    expect(canPreviewInApp("image/webp", "pic.bin")).toBe("image");
+    expect(canPreviewInApp("image/gif", "anim.gif")).toBe("image");
+    expect(canPreviewInApp("image/bmp", "bitmap.bmp")).toBe("image");
+    expect(canPreviewInApp("image/avif", "modern.avif")).toBe("image");
+    expect(canPreviewInApp("image/tiff", "scan.tif")).toBe("image");
+    expect(canPreviewInApp("video/mp4", "clip.mp4")).toBe("video");
+    expect(canPreviewInApp("video/webm", "clip.unknown")).toBe("video");
+    expect(canPreviewInApp("audio/mpeg", "song.mp3")).toBe("audio");
+    expect(canPreviewInApp("audio/flac", "lossless.dat")).toBe("audio");
+  });
+
+  it("falls back to safe extensions for generic octet-stream or empty MIME types", () => {
+    expect(canPreviewInApp("application/octet-stream", "IMG.JPG")).toBe("image");
+    expect(canPreviewInApp("binary/octet-stream", "photo.tiff")).toBe("image");
+    expect(canPreviewInApp("", "poster.avif")).toBe("image");
+    expect(canPreviewInApp("application/octet-stream", "movie.mp4")).toBe("video");
+    expect(canPreviewInApp("application/octet-stream", "clip.mov")).toBe("video");
+    expect(canPreviewInApp("", "clip.ogv")).toBe("video");
+    expect(canPreviewInApp("application/octet-stream", "podcast.m4a")).toBe("audio");
+    expect(canPreviewInApp("binary/octet-stream", "voice.opus")).toBe("audio");
+    expect(canPreviewInApp("", "README")).toBeNull();
+    expect(canPreviewInApp("application/octet-stream", "archive.zip")).toBeNull();
+  });
+
+  it("strictly rejects SVG, HTML, XHTML, PDF, Office docs, and scripts", () => {
+    expect(canPreviewInApp("image/svg+xml", "vector.svg")).toBeNull();
+    expect(canPreviewInApp("image/png", "disguised.svg")).toBeNull();
+    expect(canPreviewInApp("image/svg+xml", "vector.svgz")).toBeNull();
+    expect(canPreviewInApp("text/html", "index.html")).toBeNull();
+    expect(canPreviewInApp("text/html", "page.htm")).toBeNull();
+    expect(canPreviewInApp("application/xhtml+xml", "page.xhtml")).toBeNull();
+    expect(canPreviewInApp("application/xml", "data.xml")).toBeNull();
+    expect(canPreviewInApp("application/pdf", "doc.pdf")).toBeNull();
+    expect(canPreviewInApp("image/jpeg", "fake.pdf")).toBeNull();
+    expect(canPreviewInApp("application/msword", "legacy.doc")).toBeNull();
+    expect(
+      canPreviewInApp(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "report.docx",
+      ),
+    ).toBeNull();
+    expect(canPreviewInApp("application/vnd.ms-powerpoint", "deck.ppt")).toBeNull();
+    expect(
+      canPreviewInApp(
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "deck.pptx",
+      ),
+    ).toBeNull();
+    expect(canPreviewInApp("application/vnd.ms-excel", "sheet.xls")).toBeNull();
+    expect(
+      canPreviewInApp(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "sheet.xlsx",
+      ),
+    ).toBeNull();
+    expect(canPreviewInApp("video/mp4", "script.js")).toBeNull();
+    expect(canPreviewInApp("video/", "empty-subtype.mp4")).toBeNull();
+    expect(canPreviewInApp("audio/bad subtype", "bad.mp3")).toBeNull();
+  });
+});
+
+describe("formatMediaDuration", () => {
+  it("returns 0:00 for invalid, negative, NaN, or infinite inputs", () => {
+    expect(formatMediaDuration(Number.NaN)).toBe("0:00");
+    expect(formatMediaDuration(Number.POSITIVE_INFINITY)).toBe("0:00");
+    expect(formatMediaDuration(Number.NEGATIVE_INFINITY)).toBe("0:00");
+    expect(formatMediaDuration(-5)).toBe("0:00");
+    expect(formatMediaDuration(0)).toBe("0:00");
+  });
+
+  it("formats M:SS under 1 hour and H:MM:SS for 1 hour or longer", () => {
+    expect(formatMediaDuration(9.9)).toBe("0:09");
+    expect(formatMediaDuration(65)).toBe("1:05");
+    expect(formatMediaDuration(3599)).toBe("59:59");
+    expect(formatMediaDuration(3600)).toBe("1:00:00");
+    expect(formatMediaDuration(3661)).toBe("1:01:01");
+    expect(formatMediaDuration(12 * 3600 + 34 * 60 + 5)).toBe("12:34:05");
   });
 });

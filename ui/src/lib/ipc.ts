@@ -169,6 +169,28 @@ export interface DownloadResultDto {
   plainSizeBytes: number;
 }
 
+export interface PreparedMediaDto {
+  previewId: string;
+  fileId: string;
+  displayName: string;
+  mimeType: string;
+  kind: "image" | "video" | "audio";
+  url: string;
+  plainSizeBytes: number;
+  isEphemeral: boolean;
+}
+
+export interface PreviewProgressDto {
+  fileId: string;
+  bytesDecrypted: number;
+  totalBytes: number;
+}
+
+export interface OpenWithResultDto {
+  fileId: string;
+  isEphemeral: boolean;
+}
+
 export interface BackupRuleDto {
   ruleId: string;
   sourceType: string;
@@ -307,6 +329,14 @@ export const ipc = {
   deleteFile: (fileId: string) => invoke<void>("delete_file", { fileId }),
   getThumbnailDataUrl: (fileId: string) =>
     invoke<string | null>("get_thumbnail_data_url", { fileId }),
+  prepareMediaPreview: (fileId: string) =>
+    invoke<PreparedMediaDto>("prepare_media_preview", { fileId }),
+  cancelMediaPreview: (fileId: string) =>
+    invoke<void>("cancel_media_preview", { fileId }),
+  closeMediaPreview: (previewId: string) =>
+    invoke<void>("close_media_preview", { previewId }),
+  openFileWithSystem: (fileId: string) =>
+    invoke<OpenWithResultDto>("open_file_with_system", { fileId }),
 
   listBackupRules: () => invoke<BackupRuleDto[]>("list_backup_rules"),
   addBackupRule: (
